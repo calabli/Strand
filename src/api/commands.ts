@@ -354,7 +354,8 @@ export const api = {
   /** Discard these files' changes (added files are deleted); can be undone */
   changesDiscard: (paths: string[]): Promise<Written<null>> => (inTauri ? call("changes_discard", { paths }) : mock.changesDiscard(paths)),
   lineRollbacks: (path: string): Promise<LineRollbackPlan | null> => (inTauri ? call("line_rollbacks", { path }) : Promise.resolve(null)),
-  rollbackLine: (repo: string, path: string, stamp: string, index: number): Promise<Written<string>> => call("rollback_line", { repo, path, stamp, index }),
+  rollbackLine: (repo: string, path: string, stamp: string, index: number): Promise<Written<string>> =>
+    inTauri ? call("rollback_line", { repo, path, stamp, index }) : Promise.reject(new ApiError({ code: "NO_REPO", message: t("没有打开的仓库") })),
   untrackedAdd: (path: string): Promise<Written<null>> => (inTauri ? call("untracked_add", { path }) : mock.untracked("add", path)),
   untrackedIgnore: (path: string): Promise<Written<null>> => (inTauri ? call("untracked_ignore", { path }) : mock.untracked("ignore", path)),
   /** Move to the system Trash */
@@ -368,8 +369,9 @@ export const api = {
     inTauri ? call("diff_compare", { from, to, path, context }) : mock.diffFile(path, context),
   patchCommit: (id: string): Promise<string> => (inTauri ? call("patch_commit", { id }) : mock.patchCommit(id)),
   patchWorktree: (selection: Selection): Promise<string> => (inTauri ? call("patch_worktree", { selection }) : mock.patchWorktree(selection)),
-  /** Write text to the path chosen in the save dialog */
-  fileReadText: (path: string): Promise<string> => (inTauri ? call("file_read_text", { path }) : Promise.resolve(mock.SAMPLE_PATCH)),
+  /** Pick and read a patch file via the native open dialog; null when cancelled */
+  patchOpenDialog: (title: string, filterName: string): Promise<{ text: string; name: string } | null> =>
+    inTauri ? call("patch_open_dialog", { title, filterName }) : Promise.resolve({ text: mock.SAMPLE_PATCH, name: "sample.patch" }),
   bisectStatus: (): Promise<BisectStatus> => (inTauri ? call("bisect_status") : mock.bisectStatus()),
   bisectMark: (mark: BisectMark, rev: string | null = null): Promise<Written<BisectStatus>> => (inTauri ? call("bisect_mark", { mark, rev }) : mock.bisectMark(mark, rev)),
   bisectReset: (): Promise<Written<null>> => (inTauri ? call("bisect_reset") : mock.bisectReset()),
@@ -378,7 +380,9 @@ export const api = {
   patchPreview: (text: string): Promise<PatchPreview> => (inTauri ? call("patch_preview", { text }) : mock.patchPreview(text)),
   patchApply: (text: string, commit: boolean): Promise<Written<number>> =>
     inTauri ? call("patch_apply", { text, commit }) : mock.patchApply(text, commit),
-  fileSave: (path: string, text: string): Promise<null> => (inTauri ? call("file_save", { path, text }) : Promise.resolve(null)),
+  /** Write patch text via the native save dialog; false when cancelled */
+  patchSaveDialog: (defaultName: string, text: string, title: string, filterName: string): Promise<boolean> =>
+    inTauri ? call("patch_save_dialog", { defaultName, text, title, filterName }) : Promise.resolve(true),
   commitTree: (id: string): Promise<string[]> => (inTauri ? call("commit_tree", { id }) : mock.commitTree()),
   // Project files and file change chains
   projectFiles: (): Promise<string[]> => (inTauri ? call("project_files") : mock.projectFiles()),
@@ -440,12 +444,17 @@ export function onUpdateProgress(cb: (p: UpdateProgress) => void): () => void {
   if (!inTauri) return mock.onUpdateProgress(cb);
   let off: (() => void) | null = null;
   let cancelled = false;
-  import("@tauri-apps/api/event").then(({ listen }) =>
-    listen<UpdateProgress>("update_progress", (e) => cb(e.payload)).then((u) => {
+  void import("@tauri-apps/api/event")
+    .then(({ listen }) =>
+      listen<UpdateProgress>("update_progress", (e) => {
+        if (!cancelled) cb(e.payload);
+      }),
+    )
+    .then((u) => {
       if (cancelled) u();
       else off = u;
-    }),
-  );
+    })
+    .catch(() => {});
   return () => {
     cancelled = true;
     off?.();
@@ -457,12 +466,17 @@ export function onTaskProgress(cb: (p: TaskProgress) => void): () => void {
   if (!inTauri) return () => {};
   let off: (() => void) | null = null;
   let cancelled = false;
-  import("@tauri-apps/api/event").then(({ listen }) =>
-    listen<TaskProgress>("task_progress", (e) => cb(e.payload)).then((u) => {
+  void import("@tauri-apps/api/event")
+    .then(({ listen }) =>
+      listen<TaskProgress>("task_progress", (e) => {
+        if (!cancelled) cb(e.payload);
+      }),
+    )
+    .then((u) => {
       if (cancelled) u();
       else off = u;
-    }),
-  );
+    })
+    .catch(() => {});
   return () => {
     cancelled = true;
     off?.();
@@ -487,17 +501,60 @@ export function onAuthEvents(onAsk: (r: AuthRequest) => void, onClosed: (id: str
   }
   const offs: (() => void)[] = [];
   let cancelled = false;
-  import("@tauri-apps/api/event").then(async ({ listen }) => {
-    const a = await listen<AuthRequest>("auth_required", (e) => onAsk(e.payload));
-    const b = await listen<string>("auth_closed", (e) => onClosed(e.payload));
-    if (cancelled) {
-      a();
-      b();
-    } else offs.push(a, b);
-  });
+  void import("@tauri-apps/api/event")
+    .then(async ({ listen }) => {
+      const results = await Promise.allSettled([
+        listen<AuthRequest>("auth_required", (e) => {
+          if (!cancelled) onAsk(e.payload);
+        }),
+        listen<string>("auth_closed", (e) => {
+          if (!cancelled) onClosed(e.payload);
+        }),
+      ]);
+      const ok = results.every((r) => r.status === "fulfilled");
+      for (const r of results) {
+        if (r.status === "fulfilled") {
+          if (cancelled || !ok) r.value();
+          else offs.push(r.value);
+        }
+      }
+    })
+    .catch(() => {});
   return () => {
     cancelled = true;
     offs.forEach((f) => f());
+    offs.length = 0;
+  };
+}
+
+/** Subscribe to patch files dropped onto the desktop window (read natively by the Rust shell) */
+export function onPatchDropped(onDrop: (f: { text: string; name: string }) => void, onError: (msg: string) => void): () => void {
+  if (!inTauri) return () => {};
+  const offs: (() => void)[] = [];
+  let cancelled = false;
+  void import("@tauri-apps/api/event")
+    .then(async ({ listen }) => {
+      const results = await Promise.allSettled([
+        listen<{ text: string; name: string }>("patch_dropped", (e) => {
+          if (!cancelled) onDrop(e.payload);
+        }),
+        listen<string>("patch_drop_error", (e) => {
+          if (!cancelled) onError(e.payload);
+        }),
+      ]);
+      const ok = results.every((r) => r.status === "fulfilled");
+      for (const r of results) {
+        if (r.status === "fulfilled") {
+          if (cancelled || !ok) r.value();
+          else offs.push(r.value);
+        }
+      }
+    })
+    .catch(() => {});
+  return () => {
+    cancelled = true;
+    offs.forEach((f) => f());
+    offs.length = 0;
   };
 }
 
@@ -506,23 +563,35 @@ export function onConsoleLine(cb: (e: ConsoleEntry) => void): () => void {
   if (!inTauri) return mock.onConsoleLine(cb);
   let off: (() => void) | null = null;
   let cancelled = false;
-  import("@tauri-apps/api/event").then(({ listen }) =>
-    listen<ConsoleEntry>("console_line", (e) => cb(e.payload)).then((u) => {
+  void import("@tauri-apps/api/event")
+    .then(({ listen }) =>
+      listen<ConsoleEntry>("console_line", (e) => {
+        if (!cancelled) cb(e.payload);
+      }),
+    )
+    .then((u) => {
       if (cancelled) u();
       else off = u;
-    }),
-  );
+    })
+    .catch(() => {});
   return () => {
     cancelled = true;
     off?.();
   };
 }
 
-/** Open a URL in the system browser */
-export async function openUrl(url: string) {
-  if (!inTauri) return void window.open(url, "_blank", "noopener");
+/** Open an http(s) URL (or mailto when explicitly allowed) in the system browser */
+export async function openUrl(url: string, allowMailto = false) {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:" && !(allowMailto && parsed.protocol === "mailto:")) return;
+  if (!inTauri) return void window.open(parsed.href, "_blank", "noopener");
   const { openUrl: open } = await import("@tauri-apps/plugin-opener");
-  await open(url);
+  await open(parsed.href);
 }
 
 /** Reveal this folder in the system file manager */
@@ -537,12 +606,17 @@ export function onRepoChanged(cb: (scopes: ChangeScope[]) => void): () => void {
   if (!inTauri) return () => {};
   let off: (() => void) | null = null;
   let cancelled = false;
-  import("@tauri-apps/api/event").then(({ listen }) =>
-    listen<{ scopes: ChangeScope[] }>("repo_changed", (e) => cb(e.payload.scopes)).then((u) => {
+  void import("@tauri-apps/api/event")
+    .then(({ listen }) =>
+      listen<{ scopes: ChangeScope[] }>("repo_changed", (e) => {
+        if (!cancelled) cb(e.payload.scopes);
+      }),
+    )
+    .then((u) => {
       if (cancelled) u();
       else off = u;
-    }),
-  );
+    })
+    .catch(() => {});
   return () => {
     cancelled = true;
     off?.();

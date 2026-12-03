@@ -1,7 +1,7 @@
 // Undo, redo and the op timeline (spec §11).
 // The toolbar's undo/redo, the undo icon on toasts, the timeline at the bottom of the log, and ⌘Z / ⇧⌘Z all call this.
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, errOf } from "../api/commands";
 import type { OpInfo, OpKind, OpList, RepoState } from "../api/types";
 import type { DialogSpec } from "./Dialog";
@@ -21,19 +21,28 @@ const EMPTY: OpList = { entries: [], can_undo: false, can_redo: false };
 export function useOplog({ refreshKey, ask, applied, failed }: Deps) {
   const [list, setList] = useState<OpList>(EMPTY);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const reqSeq = useRef(0);
+  const undoRef = useRef<(toId?: number | null, confirmPushed?: boolean) => Promise<void>>(async () => {});
 
   const refresh = useCallback(() => {
-    api.oplogList(50).then(setList, () => setList(EMPTY));
+    const seq = ++reqSeq.current;
+    api.oplogList(50).then(
+      (res) => seq === reqSeq.current && setList(res),
+      () => seq === reqSeq.current && setList(EMPTY),
+    );
   }, []);
 
   useEffect(() => {
+    reqSeq.current += 1;
     if (refreshKey) refresh();
     else setList(EMPTY);
   }, [refreshKey, refresh]);
 
   const undo = useCallback(
     async (toId: number | null = null, confirmPushed = false): Promise<void> => {
-      if (busy) return;
+      if (busyRef.current) return;
+      busyRef.current = true;
       setBusy(true);
       try {
         const w = await api.oplogUndo(toId, confirmPushed);
@@ -48,7 +57,7 @@ export function useOplog({ refreshKey, ask, applied, failed }: Deps) {
             confirm: t("仍然撤销"),
             danger: true,
             onSubmit: () => {
-              undo(toId, true);
+              void undoRef.current(toId, true);
             },
           });
         } else if (err.code === "STATE_DIVERGED") {
@@ -56,15 +65,18 @@ export function useOplog({ refreshKey, ask, applied, failed }: Deps) {
           failed(t("{0}{1}。这一步和更早的步骤已标记为不能撤销。", err.message, files.length ? `（${files.join("、")}）` : ""));
         } else failed(err.message);
       } finally {
+        busyRef.current = false;
         setBusy(false);
         refresh();
       }
     },
-    [busy, applied, failed, ask, refresh],
+    [applied, failed, ask, refresh],
   );
+  undoRef.current = undo;
 
   const redo = useCallback(async () => {
-    if (busy) return;
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       const w = await api.oplogRedo();
@@ -73,10 +85,11 @@ export function useOplog({ refreshKey, ask, applied, failed }: Deps) {
     } catch (e) {
       failed(errOf(e).message);
     } finally {
+      busyRef.current = false;
       setBusy(false);
       refresh();
     }
-  }, [busy, applied, failed, refresh]);
+  }, [applied, failed, refresh]);
 
   const live = list.entries.filter((o) => !o.undone);
   const nextUndo = live.find((o) => o.kind !== "push");

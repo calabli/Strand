@@ -362,7 +362,7 @@ export function Detail({ commit, caps, ops, branch, extra, onJump, multi, multiP
           <Act icon={ICON.push} label={t("推送到这里为止")} cap={caps?.push_to ?? null} onClick={() => extra.pushTo(commit)} />
           <Act icon={ICON.parent} label={t("跳到父提交（→）")} cap={caps ? { ok: !!caps.parent, why: t("没有父提交") } : null} onClick={() => caps?.parent && onJump(caps.parent)} />
           <Act icon={ICON.child} label={t("跳到子提交（←）")} cap={caps ? { ok: !!caps.child, why: t("没有子提交") } : null} onClick={() => caps?.child && onJump(caps.child)} />
-          {caps?.web_url && <Act icon={ICON.web} label={t("在浏览器中查看")} onClick={() => openUrl(caps.web_url!)} />}
+          {caps?.web_url && <Act icon={ICON.web} label={t("在浏览器中查看")} onClick={() => void openUrl(caps.web_url!).catch(() => {})} />}
         </div>
         <h1>
           <Found t={commit.title} find={msgRe} />

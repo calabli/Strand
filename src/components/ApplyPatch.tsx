@@ -5,7 +5,6 @@
 import { useEffect, useState } from "react";
 import { api, errOf } from "../api/commands";
 import type { OpInfo, PatchPreview, RepoState } from "../api/types";
-import { inTauri } from "../api/commands";
 import { StatusBadge } from "./FileRow";
 import { useReturnFocus } from "./focus";
 import { t, tr } from "../i18n";
@@ -21,11 +20,7 @@ interface Props {
 
 /** Pick a patch file and read its text; null when cancelled */
 export async function pickPatchFile(): Promise<{ text: string; name: string } | null> {
-  if (!inTauri) return { text: await api.fileReadText(""), name: "fix-graph.patch" };
-  const { open } = await import("@tauri-apps/plugin-dialog");
-  const path = await open({ multiple: false, title: t("选择补丁文件"), filters: [{ name: t("补丁"), extensions: ["patch", "diff", "txt"] }] });
-  if (typeof path !== "string") return null;
-  return { text: await api.fileReadText(path), name: path.slice(path.lastIndexOf("/") + 1) };
+  return api.patchOpenDialog(t("选择补丁文件"), t("补丁"));
 }
 
 export function ApplyPatch({ initial, onClose, done, failed, say }: Props) {

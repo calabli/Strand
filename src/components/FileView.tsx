@@ -427,13 +427,14 @@ export function FileView({ path, at, changed, onLocate, showHistory, reloadKey, 
           {req?.kind === "text" && choice ? (
             <PreviewPane key={JSON.stringify([choice.id, req.path, req.rev])} choice={choice} path={req.path} rev={req.rev} file={fileNow} reloadKey={(reloadKey ?? 0) + saved} anchor={anchor} />
           ) : req?.kind === "diff" ? (
-            <DiffView diff={diff.data} loading={diff.loading} error={diff.error} source={req.label} find={findRe} readOnly={req.to !== null} rollback={single === WORK && req.to === null ? rollback : undefined} blameSides={{ left: req.from ? { path: req.fromPath, rev: req.from } : null, right: { path: req.toPath, rev: req.to } }} onLocate={onLocate} onClose={() => (sel.length === 2 ? setSel([sel[1]]) : setMode("text"))} />
+            <DiffView diff={diff.data} loading={diff.loading} error={diff.error} source={req.label} find={findRe} readOnly={req.to !== null} rollback={single === WORK && req.to === null ? rollback : undefined} worktreeRead={req.to === null ? (worktreeRead === null ? null : worktreeRead + saved) : undefined} blameSides={{ left: req.from ? { path: req.fromPath, rev: req.from } : null, right: { path: req.toPath, rev: req.to } }} onLocate={onLocate} onClose={() => (sel.length === 2 ? setSel([sel[1]]) : setMode("text"))} />
           ) : (
             <TextView
               load={text}
               focus={jump?.line ?? null}
               find={findRe}
               blame={annot && req?.kind === "text" ? { path: req.path, rev: req.rev } : null}
+              worktreeRead={req?.kind === "text" && req.rev === null ? (worktreeRead === null ? null : worktreeRead + saved) : undefined}
               onToggleBlame={() => setAnnot((a) => !a)}
               onLocate={onLocate}
               onPrevious={(rev, p, line) => {
@@ -480,6 +481,7 @@ function TextView({
   focus,
   find: findProp,
   blame,
+  worktreeRead,
   onToggleBlame,
   onLocate,
   onPrevious,
@@ -492,6 +494,7 @@ function TextView({
   find: RegExp | null;
   /** Which revision to blame (rev empty is the worktree); null hides the annotations */
   blame: { path: string; rev: string | null } | null;
+  worktreeRead?: number | null;
   onToggleBlame: () => void;
   onLocate: (id: string) => void;
   /** Show the revision before the commit that changed a line (rev, path there, the line's number in that commit) */
@@ -509,17 +512,18 @@ function TextView({
   // ⌘-click / ⌘B / ⌥F7: definitions, usages, imported files (searched in the worktree)
   useNavClicks(box, f?.path ?? null);
   // Blame the whole file once per revision; lines are matched by number
-  const blameKey = blame ? JSON.stringify(blame) : "";
+  const blameIsWorktree = blame?.rev === null;
+  const blameKey = blame ? JSON.stringify([blame, blameIsWorktree ? (worktreeRead ?? 0) : 0]) : "";
   const [bl, setBl] = useState<{ key: string; side: BSide | null } | null>(null);
   useEffect(() => {
-    if (!blameKey) return;
+    if (!blameKey || (blameIsWorktree && worktreeRead === null)) return;
     let live = true;
     blameSide(blame).then((side) => live && setBl({ key: blameKey, side }));
     return () => {
       live = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [blameKey]);
+  }, [blameKey, worktreeRead]);
   const side = bl?.key === blameKey ? bl.side : null;
   // Age coloring: 5 levels between the earliest and latest commit times in this file
   const [tMin, tMax] = useMemo(() => {

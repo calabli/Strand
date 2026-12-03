@@ -99,11 +99,7 @@ export async function saveText(name: string, text: string): Promise<boolean> {
     URL.revokeObjectURL(a.href);
     return true;
   }
-  const { save } = await import("@tauri-apps/plugin-dialog");
-  const path = await save({ defaultPath: name, title: t("保存补丁"), filters: [{ name: t("补丁"), extensions: ["patch", "diff"] }] });
-  if (!path) return false;
-  await api.fileSave(path, text);
-  return true;
+  return api.patchSaveDialog(name, text, t("保存补丁"), t("补丁"));
 }
 
 /** Patch window (spec §10.4): a read-only text box with copy to clipboard and save as file */

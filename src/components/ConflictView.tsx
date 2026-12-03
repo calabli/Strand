@@ -62,6 +62,7 @@ export function ConflictView({ session, repo, onDone, onChanged, onLater, onAbor
   // Marks are saved per "this operation": when the commits on either side change (e.g. the rebase moved to the next commit), it's a new round
   const key = `strand.marks:${repo.path}:${session.kind}:${session.mine.commit ?? ""}:${session.theirs.commit ?? ""}`;
   const saved = session.saved_marks?.[key];
+  const [stateKey, setStateKey] = useState(key);
   const [marks, setMarks] = useState<Marks>(() => load(key, saved));
   const [undo, setUndo] = useState<Marks[]>([]);
   const [redo, setRedo] = useState<Marks[]>([]);
@@ -73,13 +74,16 @@ export function ConflictView({ session, repo, onDone, onChanged, onLater, onAbor
   const [preview, setPreview] = useState<Set<string>>(new Set());
 
   useEffect(() => {
+    setStateKey(key);
     setMarks(load(key, saved));
     setResolved(loadResolved(key, saved));
     setUndo([]);
     setRedo([]);
     setChecked(false);
-  }, [key]);
-  useEffect(() => save(key, marks, resolved), [key, marks, resolved]);
+  }, [key, saved]);
+  useEffect(() => {
+    if (stateKey === key) save(key, marks, resolved);
+  }, [stateKey, key, marks, resolved]);
 
   // The core layer also lists resolved files (including those git add-ed on the command line); show them together with the ones recorded here
   const files = useMemo(() => session.files.filter((f) => !f.resolved), [session.files]);
@@ -93,13 +97,16 @@ export function ConflictView({ session, repo, onDone, onChanged, onLater, onAbor
     if (open && !file) setOpen(null);
   }, [open, file]);
 
-  /** Change a mark: record an undo step */
+  const marksRef = useRef(marks);
+  marksRef.current = marks;
+  /** Change a mark: record an undo step (computed outside the state updater so StrictMode doesn't duplicate undo entries) */
   const change = useCallback((f: (m: Marks) => Marks) => {
-    setMarks((m) => {
-      setUndo((u) => [...u.slice(-200), m]);
-      setRedo([]);
-      return f(m);
-    });
+    const prev = marksRef.current;
+    const next = f(prev);
+    marksRef.current = next;
+    setUndo((u) => [...u.slice(-200), prev]);
+    setRedo([]);
+    setMarks(next);
   }, []);
   const setMark = (path: string, id: string, patch: Partial<ChangeMark>) =>
     change((m) => ({ ...m, [path]: { ...m[path], [id]: { ...markOf(m[path], id), ...patch } } }));
@@ -128,18 +135,23 @@ export function ConflictView({ session, repo, onDone, onChanged, onLater, onAbor
   const left = unmarked + files.filter((f) => f.kind !== "text").length;
   useEffect(() => onProgress?.(left), [left, onProgress]);
 
+  const focusTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(focusTimer.current), []);
+
   /**
    * After a file is handled, its row moves to "resolved" and its buttons disappear, so keyboard users would lose their place (spec §12.4):
    * when focus was in the conflict view (or already fell to the page), move it to the first button of the next unresolved file; when all are done, to "finish"
    */
-  const focusNext = () =>
-    window.setTimeout(() => {
+  const focusNext = () => {
+    window.clearTimeout(focusTimer.current);
+    focusTimer.current = window.setTimeout(() => {
       const a = document.activeElement;
       if (a && a !== document.body && !a.closest(".cf-list-wrap, .mw")) return;
       const next = document.querySelector<HTMLButtonElement>(".cf-box .cf-row:not(.cf-th):not(.done) .cf-a button:not(:disabled)");
       const done = document.querySelector<HTMLButtonElement>(".cf-foot button.primary, .cf-foot .ib.lg:last-child");
       (next ?? done)?.focus();
     }, 300);
+  };
 
   /** After a write: finish if the session ended, otherwise let the outside re-read */
   const after = async (p: Promise<{ state: RepoState }>, path?: string) => {
@@ -575,6 +587,7 @@ function MergeWindow(p: WinProps) {
     window.addEventListener("wheel", cancel, { passive: true });
     window.addEventListener("keydown", cancel);
     return () => {
+      window.clearTimeout(jumpTimer.current);
       window.removeEventListener("wheel", cancel);
       window.removeEventListener("keydown", cancel);
     };

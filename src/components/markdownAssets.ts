@@ -35,8 +35,15 @@ export class MarkdownImageCache {
     let url = this.urls.get(path);
     if (!url) {
       const type = imageMime[extOf(path)];
-      url = api.fileBytes(path, rev).then((buf) => URL.createObjectURL(new Blob([buf], { type: typeof type === "string" ? type : "application/octet-stream" })));
-      this.urls.set(path, url);
+      const req = api.fileBytes(path, rev).then(
+        (buf) => URL.createObjectURL(new Blob([buf], { type: typeof type === "string" ? type : "application/octet-stream" })),
+        (e) => {
+          if (this.urls.get(path) === req) this.urls.delete(path);
+          throw e;
+        },
+      );
+      this.urls.set(path, req);
+      url = req;
     }
     return url;
   }

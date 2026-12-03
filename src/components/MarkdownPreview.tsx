@@ -113,7 +113,7 @@ export function MarkdownView({ path, rev, text, reloadKey, anchor, live }: Omit<
     if (!el || html === null || !cache) return;
     let active = true;
     for (const img of Array.from(el.querySelectorAll<HTMLImageElement>("img[data-md-src]"))) {
-      const src = img.dataset.mdSrc ?? "";
+      const src = (img.dataset.mdSrc ?? "").trim();
       if (webImage.test(src)) {
         const placeholder = document.createElement("span");
         placeholder.className = "md-ext-img";
@@ -178,7 +178,7 @@ export function MarkdownView({ path, rev, text, reloadKey, anchor, live }: Omit<
     if (!a) return;
     const href = a.getAttribute("href")?.trim() ?? "";
     e.preventDefault();
-    if (EXTERNAL.test(href)) return void openUrl(href);
+    if (EXTERNAL.test(href)) return void openUrl(href, true);
     if (href.startsWith("//")) return void openUrl(`https:${href}`);
     if (href.startsWith("#")) return scrollTo(decodeMarkdownRef(href.slice(1)));
     const target = resolveMarkdownPath(path, href);

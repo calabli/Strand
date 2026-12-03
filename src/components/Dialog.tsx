@@ -27,16 +27,35 @@ export interface DialogSpec {
    * returning undefined means done and the dialog closes.
    */
   onSubmit: (value: string, alt: boolean, extra: { note: string; choice: string }) => Promise<string | void> | string | void;
+  /** Runs when the user cancels or dismisses the dialog (Escape, backdrop click, Cancel button, or replaced by another dialog) */
+  onCancel?: () => void;
 }
 
 export function useDialog() {
   const [spec, setSpec] = useState<DialogSpec | null>(null);
-  const open = useCallback((s: DialogSpec) => setSpec(s), []);
-  const el = spec ? <Dialog key={spec.title} spec={spec} onClose={() => setSpec(null)} /> : null;
-  return [el, open] as const;
+  const specRef = useRef<DialogSpec | null>(null);
+  specRef.current = spec;
+  const open = useCallback((s: DialogSpec) => {
+    const prev = specRef.current;
+    specRef.current = s;
+    setSpec(s);
+    prev?.onCancel?.();
+  }, []);
+  const cancel = useCallback(() => {
+    const prev = specRef.current;
+    specRef.current = null;
+    setSpec(null);
+    prev?.onCancel?.();
+  }, []);
+  const close = useCallback(() => {
+    specRef.current = null;
+    setSpec(null);
+  }, []);
+  const el = spec ? <Dialog key={spec.title} spec={spec} onClose={close} onCancel={cancel} /> : null;
+  return [el, open, cancel] as const;
 }
 
-function Dialog({ spec, onClose }: { spec: DialogSpec; onClose: () => void }) {
+function Dialog({ spec, onClose, onCancel }: { spec: DialogSpec; onClose: () => void; onCancel: () => void }) {
   useReturnFocus();
   const [value, setValue] = useState(spec.input?.initial ?? spec.initialChoice ?? spec.choices?.[0]?.value ?? "");
   // With both an input and radio options, the option is kept separately
@@ -89,7 +108,7 @@ function Dialog({ spec, onClose }: { spec: DialogSpec; onClose: () => void }) {
     <div
       className="modal-back"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !busy) onClose();
+        if (e.target === e.currentTarget && !busy) onCancel();
       }}
     >
       <div
@@ -98,7 +117,7 @@ function Dialog({ spec, onClose }: { spec: DialogSpec; onClose: () => void }) {
         aria-modal="true"
         aria-label={spec.title}
         onKeyDown={(e) => {
-          if (e.key === "Escape" && !busy) onClose();
+          if (e.key === "Escape" && !busy) onCancel();
           const multi = e.target instanceof HTMLTextAreaElement;
           if (e.key === "Enter" && !e.nativeEvent.isComposing && ((e.target instanceof HTMLInputElement && e.target.type !== "radio") || (multi && (e.metaKey || e.ctrlKey)))) {
             e.preventDefault();
@@ -167,7 +186,7 @@ function Dialog({ spec, onClose }: { spec: DialogSpec; onClose: () => void }) {
           </p>
         )}
         <div className="modal-btns">
-          <button type="button" className="btn" onClick={onClose} disabled={busy}>
+          <button type="button" className="btn" onClick={onCancel} disabled={busy}>
             {t("取消")}
           </button>
           {spec.alt && (

@@ -66,7 +66,18 @@ const MAX_LINES = 20000;
 
 let worker: Worker | null = null;
 let seq = 0;
-const waiting = new Map<number, (out: (Tok[][] | null)[]) => void>();
+const waiting = new Map<number, { resolve: (out: (Tok[][] | null)[]) => void; count: number }>();
+
+function resetWorker() {
+  if (worker) {
+    worker.terminate();
+    worker = null;
+  }
+  for (const [, entry] of waiting) {
+    entry.resolve(Array.from({ length: entry.count }, () => null));
+  }
+  waiting.clear();
+}
 
 /**
  * Color some texts; returns per-line colored runs for each (null for unknown languages or texts too large).
@@ -79,13 +90,18 @@ export function highlight(lang: string | null, texts: string[], complete = false
   if (!worker) {
     worker = new Worker(new URL("./hl.worker.ts", import.meta.url), { type: "module" });
     worker.onmessage = (e: MessageEvent<{ id: number; out: (Tok[][] | null)[] }>) => {
-      waiting.get(e.data.id)?.(e.data.out);
-      waiting.delete(e.data.id);
+      const entry = waiting.get(e.data.id);
+      if (entry) {
+        waiting.delete(e.data.id);
+        entry.resolve(e.data.out);
+      }
     };
+    worker.onerror = () => resetWorker();
+    worker.onmessageerror = () => resetWorker();
   }
   const id = ++seq;
   return new Promise((resolve) => {
-    waiting.set(id, resolve);
+    waiting.set(id, { resolve, count: texts.length });
     worker!.postMessage({ id, lang, texts, complete });
   });
 }

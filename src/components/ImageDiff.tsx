@@ -18,7 +18,11 @@ const MIME: Record<string, string> = {
   svg: "image/svg+xml",
 };
 
-const ext = (p: string) => p.slice(p.lastIndexOf(".") + 1).toLowerCase();
+const ext = (p: string) => {
+  const base = p.slice(Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")) + 1);
+  const i = base.lastIndexOf(".");
+  return i > 0 ? base.slice(i + 1).toLowerCase() : "";
+};
 /** Files that can be shown as images (svg is text and normally gets a text diff, but can be shown as an image here too) */
 export const isImage = (p: string) => ext(p) in MIME;
 
@@ -130,9 +134,13 @@ export function ImageDiff({ left, right, compact, names }: { left: Side; right: 
     </div>
   );
 
+  const dragCleanup = useRef<(() => void) | null>(null);
+  useEffect(() => () => dragCleanup.current?.(), []);
+
   const drag = (e: React.PointerEvent) => {
     const el = box.current;
     if (!el) return;
+    dragCleanup.current?.();
     const r = el.getBoundingClientRect();
     const set = (x: number) => setPos(Math.max(0, Math.min(100, ((x - r.left) / r.width) * 100)));
     set(e.clientX);
@@ -140,9 +148,13 @@ export function ImageDiff({ left, right, compact, names }: { left: Side; right: 
     const up = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+      if (dragCleanup.current === up) dragCleanup.current = null;
     };
+    dragCleanup.current = up;
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
   };
 
   return (

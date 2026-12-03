@@ -92,8 +92,28 @@ export function FileEditor({ path, line, onClose, onSaved, closeOnSave, goto, ro
   useLinkedScroll(body, !!md && split && markdownSyncScroll && orig != null);
   useKeymap();
 
+  const owner = useRef<symbol>(Symbol("editor"));
+  const activePath = useRef(path);
+  activePath.current = path;
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
   useEffect(() => {
     let live = true;
+    // Reset all per-file state and refs immediately on `path` change so an in-flight save never writes stale text to a different file
+    baseline.current = null;
+    draft.current = "";
+    setOrig(null);
+    setText("");
+    setError(null);
+    setAsking(false);
+    setAutoOff(false);
+    setDiskEdit(null);
     api.fileText(path, null).then(
       (f) => {
         if (!live) return;
@@ -137,9 +157,12 @@ export function FileEditor({ path, line, onClose, onSaved, closeOnSave, goto, ro
   const base = orig?.replace(/\r\n/g, "\n") ?? "";
   const dirty = orig != null && text !== base;
   useEffect(() => {
-    setDirty(path, dirty || pastingImages > 0);
+    setDirty(path, dirty || pastingImages > 0, owner.current);
   }, [path, dirty, pastingImages]);
-  useEffect(() => () => setDirty(path, false), [path]);
+  useEffect(() => {
+    const tok = owner.current;
+    return () => setDirty(path, false, tok);
+  }, [path]);
 
   const lines = useMemo(() => text.split("\n").length, [text]);
   const indent = useMemo(() => {
@@ -152,7 +175,9 @@ export function FileEditor({ path, line, onClose, onSaved, closeOnSave, goto, ro
 
   /** Save what's in the editor now; auto when triggered by auto-save (stays in the editor, stops auto-saving on failure) */
   const save = async (auto = false): Promise<boolean> => {
+    const targetPath = path;
     while (saving.current) if (!(await saving.current)) return false;
+    if (!mounted.current || activePath.current !== targetPath) return false;
     const original = baseline.current;
     if (original == null) return false;
     const snapshot = draft.current;
@@ -161,7 +186,8 @@ export function FileEditor({ path, line, onClose, onSaved, closeOnSave, goto, ro
     setError(null);
     const task = Promise.resolve().then(async () => {
       try {
-        await api.saveWorktreeFile(path, snapshot, original);
+        await api.saveWorktreeFile(targetPath, snapshot, original);
+        if (!mounted.current || activePath.current !== targetPath) return true;
         baseline.current = original.includes("\r\n") ? snapshot.replace(/\n/g, "\r\n") : snapshot;
         setOrig(baseline.current);
         setAutoOff(false);
@@ -169,17 +195,19 @@ export function FileEditor({ path, line, onClose, onSaved, closeOnSave, goto, ro
         onSaved();
         return true;
       } catch (e) {
-        setError(errOf(e).message);
-        if (auto) setAutoOff(true);
+        if (mounted.current && activePath.current === targetPath) {
+          setError(errOf(e).message);
+          if (auto) setAutoOff(true);
+        }
         return false;
       } finally {
         saving.current = null;
-        setBusy(false);
+        if (mounted.current) setBusy(false);
       }
     });
     saving.current = task;
     const ok = await task;
-    if (ok && closeOnSave && !auto && draft.current === snapshot) onClose();
+    if (ok && closeOnSave && !auto && mounted.current && activePath.current === targetPath && draft.current === snapshot) onClose();
     return ok;
   };
   const saveRef = useRef(save);

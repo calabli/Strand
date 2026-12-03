@@ -27,6 +27,8 @@ export interface LogData {
   row: (i: number) => { commit: Commit; graph?: GraphRow; folded?: number } | undefined;
   /** Make sure rows in [start, end) are loaded or loading */
   ensure: (start: number, end: number) => void;
+  /** Bumps whenever cached page contents update */
+  version: number;
   error: { code: ErrorCode; message: string } | null;
 }
 
@@ -39,7 +41,7 @@ export function useLog(repoKey: string | null, query: LogQuery): LogData {
   const [total, setTotal] = useState(0);
   const [lanes, setLanes] = useState(1);
   const [loading, setLoading] = useState(false);
-  const [, setVersion] = useState(0);
+  const [version, setVersion] = useState(0);
   const [error, setError] = useState<LogData["error"]>(null);
   const [partial, setPartial] = useState(false);
   const refreshTimer = useRef<number | undefined>(undefined);
@@ -48,6 +50,8 @@ export function useLog(repoKey: string | null, query: LogQuery): LogData {
   q.current = query;
   const qKey = JSON.stringify(query);
 
+  const refreshSeq = useRef(0);
+
   // Results not complete yet: re-query the loaded pages (at least the first) a little later
   const scheduleRefresh = useCallback(() => {
     if (refreshTimer.current !== undefined) return;
@@ -55,16 +59,21 @@ export function useLog(repoKey: string | null, query: LogQuery): LogData {
     refreshTimer.current = window.setTimeout(() => {
       refreshTimer.current = undefined;
       if (gen !== generation.current) return;
+      const seq = ++refreshSeq.current;
       const loaded = new Set([0, ...pages.current.keys()]);
       for (const page of loaded) {
         api.logQuery(page * PAGE, PAGE, q.current.filter, q.current.sort).then(
           (p) => {
-            if (gen !== generation.current) return;
+            if (gen !== generation.current || seq !== refreshSeq.current) return;
             pages.current.set(page, { rows: p.rows, graph: p.graph, folded: p.folded });
-            setTotal(p.total);
-            setPartial(!!p.partial);
+            if (page === 0) {
+              stale.current.clear();
+              setTotal(p.total);
+              setLanes(p.lanes);
+              setPartial(!!p.partial);
+              if (p.partial) scheduleRefresh();
+            }
             setVersion((v) => v + 1);
-            if (p.partial) scheduleRefresh();
           },
           () => {},
         );
@@ -81,10 +90,16 @@ export function useLog(repoKey: string | null, query: LogQuery): LogData {
       .then((p) => {
         if (gen !== generation.current) return; // The repository or filters already changed; drop the old results
         pages.current.set(page, { rows: p.rows, graph: p.graph, folded: p.folded });
-        if (page === 0) stale.current.clear();
-        setTotal(p.total);
-        setLanes(p.lanes);
-        setPartial(!!p.partial);
+        if (page === 0) {
+          stale.current.clear();
+          setTotal(p.total);
+          setLanes(p.lanes);
+          setPartial(!!p.partial);
+        } else if (pages.current.has(0)) {
+          setTotal(p.total);
+          setLanes(p.lanes);
+          setPartial(!!p.partial);
+        }
         setError(null);
         setVersion((v) => v + 1);
         if (p.partial) scheduleRefresh();
@@ -104,6 +119,7 @@ export function useLog(repoKey: string | null, query: LogQuery): LogData {
 
   useEffect(() => {
     generation.current += 1;
+    refreshSeq.current += 1;
     // Same repository (repoKey is "path#time"): keep old pages until the new first page arrives; clear them for a different repository
     const hash = repoKey ? repoKey.lastIndexOf("#") : -1;
     const repoPath = repoKey ? (hash >= 0 ? repoKey.slice(0, hash) : repoKey) : null;
@@ -118,7 +134,15 @@ export function useLog(repoKey: string | null, query: LogQuery): LogData {
     if (repoKey) {
       setLoading(true);
       load(0);
-    } else setTotal(0);
+    } else {
+      setTotal(0);
+      setLoading(false);
+    }
+    return () => {
+      generation.current += 1;
+      window.clearTimeout(refreshTimer.current);
+      refreshTimer.current = undefined;
+    };
   }, [repoKey, qKey, load]);
 
   const row = useCallback((i: number) => {
@@ -136,5 +160,5 @@ export function useLog(repoKey: string | null, query: LogQuery): LogData {
     [load],
   );
 
-  return { total, lanes, loading, partial, row, ensure, error };
+  return { total, lanes, loading, partial, row, ensure, version, error };
 }

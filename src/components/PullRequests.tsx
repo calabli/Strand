@@ -84,17 +84,32 @@ export function PullRequestsView({ hosting, refs, ask, onCheckout, onCreate, rel
   const [sel, setSel] = useState<number | null>(null);
   const [checks, setChecks] = useState<Record<number, Checks | "loading" | "error">>({});
   const [busy, setBusy] = useState(false);
+  const mountedRef = useRef(true);
+  const loadSeq = useRef(0);
+  const checksGen = useRef(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadSeq.current++;
+      checksGen.current++;
+    };
+  }, []);
 
   const load = useCallback(() => {
+    const seq = ++loadSeq.current;
+    checksGen.current++;
     setBusy(true);
     setError(null);
     api.prList().then(
       (l) => {
+        if (!mountedRef.current || seq !== loadSeq.current) return;
         setList(l);
         setChecks({});
         setBusy(false);
       },
       (e) => {
+        if (!mountedRef.current || seq !== loadSeq.current) return;
         setError({ text: tr(errOf(e).message), token: needsToken(e) });
         setBusy(false);
       },
@@ -105,10 +120,15 @@ export function PullRequestsView({ hosting, refs, ask, onCheckout, onCreate, rel
   const pick = (p: PullRequest) => {
     setSel(p.number);
     if (checks[p.number] && checks[p.number] !== "error") return;
+    const gen = checksGen.current;
     setChecks((c) => ({ ...c, [p.number]: "loading" }));
     api.prChecks(p.number, p.head_sha).then(
-      (r) => setChecks((c) => ({ ...c, [p.number]: r })),
-      () => setChecks((c) => ({ ...c, [p.number]: "error" })),
+      (r) => {
+        if (mountedRef.current && gen === checksGen.current) setChecks((c) => ({ ...c, [p.number]: r }));
+      },
+      () => {
+        if (mountedRef.current && gen === checksGen.current) setChecks((c) => ({ ...c, [p.number]: "error" }));
+      },
     );
   };
 
@@ -236,6 +256,9 @@ export function CreatePr({ hosting, refs, lastTitle, lastBody, ask, onClose, onC
   );
   const def = ["main", "master", "develop", "trunk"].find((b) => bases.includes(b)) ?? bases[0] ?? "";
   const [base, setBase] = useState(def);
+  useEffect(() => {
+    if (!base && def) setBase(def);
+  }, [base, def]);
   const [title, setTitle] = useState(lastTitle);
   const [body, setBody] = useState(lastBody);
   const [draft, setDraft] = useState(false);

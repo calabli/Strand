@@ -61,9 +61,15 @@ export function useRemoteOps({ repo, done, failed, say, locate }: Deps) {
   const locateRef = useRef(locate);
   locateRef.current = locate;
   const goLocate = (id: string) => locateRef.current?.(id);
+  const repoPathRef = useRef<string | null>(repo?.path ?? null);
+  repoPathRef.current = repo?.path ?? null;
   /** The pull action of a "fetched, N new commits" balloon */
   const pullRef = useRef<() => void>(() => {});
   const [running, setRunning] = useState<{ kind: RemoteKind; task: string; text: string; percent?: number } | null>(null);
+  const runningRef = useRef<string | null>(null);
+  const taskSeq = useRef(0);
+  const pullPreviewSeq = useRef(0);
+  const pushPreviewSeq = useRef(0);
   const [push, setPush] = useState<PushPreview | null>(null);
   const [pullPanel, setPullPanel] = useState<PullPreview | null>(null);
   const lastFetch = useRef(0);
@@ -71,6 +77,10 @@ export function useRemoteOps({ repo, done, failed, say, locate }: Deps) {
   const [pullMode, setPullModeState] = useState<PullMode>("merge");
 
   useEffect(() => {
+    setPush(null);
+    setPullPanel(null);
+    pullPreviewSeq.current++;
+    pushPreviewSeq.current++;
     if (!modeKey) return;
     try {
       setPullModeState(localStorage.getItem(modeKey) === "rebase" ? "rebase" : "merge");
@@ -95,6 +105,11 @@ export function useRemoteOps({ repo, done, failed, say, locate }: Deps) {
     [],
   );
 
+  const clearTask = useCallback((task: string) => {
+    if (runningRef.current === task) runningRef.current = null;
+    setRunning((r) => (r?.task === task ? null : r));
+  }, []);
+
   /** Run a network task; CANCELLED isn't reported, other errors go to onError */
   const runTask = useCallback(
     async <T,>(
@@ -104,16 +119,21 @@ export function useRemoteOps({ repo, done, failed, say, locate }: Deps) {
       onError?: (e: ReturnType<typeof errOf>) => boolean,
       keepLog?: (r: T) => boolean,
     ) => {
-      const task = `${kind}-${Date.now()}`;
+      if (runningRef.current) return false;
+      const task = `${kind}-${Date.now()}-${++taskSeq.current}`;
+      const startRepo = repoPathRef.current;
       const started = Date.now();
+      runningRef.current = task;
       setRunning({ kind, task, text: "" });
       try {
         const w = await f(task);
+        if (repoPathRef.current !== startRepo) return false;
         const msg = addNote(ok(w.result), w.note);
         done(w.state, msg, w.op?.kind === "push" ? undefined : w.op, keepLog?.(w.result));
         notifyIfAway(started, NOTIFY_TITLE[kind](true), plain(msg));
         return true;
       } catch (e) {
+        if (repoPathRef.current !== startRepo) return false;
         const err = errOf(e);
         if (err.code === "CANCELLED") failed("");
         else if (!onError?.(err)) {
@@ -122,10 +142,10 @@ export function useRemoteOps({ repo, done, failed, say, locate }: Deps) {
         }
         return false;
       } finally {
-        setRunning(null);
+        clearTask(task);
       }
     },
-    [done, failed],
+    [done, failed, clearTask],
   );
 
   const fetch = useCallback(
@@ -184,25 +204,34 @@ export function useRemoteOps({ repo, done, failed, say, locate }: Deps) {
    */
   const pull = useCallback(
     async (mode: PullMode = pullMode) => {
-      const task = `pull-${Date.now()}`;
+      if (runningRef.current) return false;
+      const task = `pull-${Date.now()}-${++taskSeq.current}`;
+      const startRepo = repoPathRef.current;
+      runningRef.current = task;
       setRunning({ kind: "pull", task, text: "" });
       let fetched: Written<{ behind: number; refs_changed?: boolean }>;
       try {
         // Only the upstream's remote: another unreachable remote shouldn't stop the pull
         fetched = await api.remoteFetch(task, false, true);
       } catch (e) {
-        setRunning(null);
+        clearTask(task);
+        if (repoPathRef.current !== startRepo) return false;
         const err = errOf(e);
         failed(err.code === "CANCELLED" ? "" : err.message);
         return false;
       }
+      if (repoPathRef.current !== startRepo) {
+        clearTask(task);
+        return false;
+      }
       if (fetched.result.behind === 0) {
-        setRunning(null);
+        clearTask(task);
         done(fetched.state, pullNote({ outcome: "up_to_date", incoming: 0 }), undefined, !fetched.result.refs_changed);
         return true;
       }
       const preview = await api.remotePullPreview(mode).catch(() => null);
-      setRunning(null);
+      clearTask(task);
+      if (repoPathRef.current !== startRepo) return false;
       if (preview && preview.conflicts.length > 0) {
         done(fetched.state, "", undefined, !fetched.result.refs_changed);
         setPullPanel(preview);
@@ -210,7 +239,7 @@ export function useRemoteOps({ repo, done, failed, say, locate }: Deps) {
       }
       return runPull(mode, true);
     },
-    [pullMode, done, failed, runPull],
+    [pullMode, done, failed, runPull, clearTask],
   );
   pullRef.current = () => void pull();
 
@@ -218,9 +247,14 @@ export function useRemoteOps({ repo, done, failed, say, locate }: Deps) {
   const previewMode = useCallback(
     async (mode: PullMode) => {
       setPullMode(mode);
+      const seq = ++pullPreviewSeq.current;
+      const startRepo = repoPathRef.current;
       try {
-        setPullPanel(await api.remotePullPreview(mode));
+        const next = await api.remotePullPreview(mode);
+        if (seq !== pullPreviewSeq.current || repoPathRef.current !== startRepo) return;
+        setPullPanel(next);
       } catch (e) {
+        if (seq !== pullPreviewSeq.current || repoPathRef.current !== startRepo) return;
         setPullPanel(null);
         failed(errOf(e).message);
       }
@@ -245,11 +279,15 @@ export function useRemoteOps({ repo, done, failed, say, locate }: Deps) {
   /** Open the push dialog (spec §7.3: always open the dialog first; only a notice when there's nothing to push) */
   /** Open the push dialog; with to set, it's "push up to here" (spec §5.6) */
   const openPush = useCallback(async (to: string | null = null) => {
+    const seq = ++pushPreviewSeq.current;
+    const startRepo = repoPathRef.current;
     try {
       const p = await api.remotePushPreview(to);
+      if (seq !== pushPreviewSeq.current || repoPathRef.current !== startRepo) return;
       if (p.commits.length === 0 && !p.new_branch && p.behind === 0 && (p.to || p.unpushed_tags.length === 0)) return say(t("没有需要推送的提交"));
       setPush(p);
     } catch (e) {
+      if (seq !== pushPreviewSeq.current || repoPathRef.current !== startRepo) return;
       failed(errOf(e).message);
     }
   }, [failed, say]);
@@ -277,7 +315,16 @@ export function useRemoteOps({ repo, done, failed, say, locate }: Deps) {
   /** New branch: change the remote to push to and preview again */
   const pickPushRemote = useCallback(
     (r: string) => {
-      api.remotePushPreview(push?.to ?? null, r).then(setPush, (e) => failed(errOf(e).message));
+      const seq = ++pushPreviewSeq.current;
+      const startRepo = repoPathRef.current;
+      api.remotePushPreview(push?.to ?? null, r).then(
+        (p) => {
+          if (seq === pushPreviewSeq.current && repoPathRef.current === startRepo) setPush(p);
+        },
+        (e) => {
+          if (seq === pushPreviewSeq.current && repoPathRef.current === startRepo) failed(errOf(e).message);
+        },
+      );
     },
     [push, failed],
   );

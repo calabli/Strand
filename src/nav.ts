@@ -31,6 +31,12 @@ const fwd: Place[] = [];
 /** Where the last jump went: where "back" returns from */
 let here: Place | null = null;
 
+export function clearNav() {
+  back.length = 0;
+  fwd.length = 0;
+  here = null;
+}
+
 /** Open a place, remembering where we came from for ⌘[ */
 export function jump(to: Place, from: Place | null) {
   if (from && (from.path !== to.path || from.line !== to.line || (from.rev ?? null) !== (to.rev ?? null) || from.anchor !== to.anchor)) {

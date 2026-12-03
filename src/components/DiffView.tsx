@@ -37,7 +37,7 @@ interface Props {
   source: string;
   onClose: () => void;
   rollback?: RollbackControls;
-  worktreeRead?: number;
+  worktreeRead?: number | null;
   /** Line checks: when given, show checkboxes. Line keys are "blockIndex:lineIndex" */
   pick?: {
     excluded: Set<string>;
@@ -278,16 +278,17 @@ export function DiffView({ diff, loading, error, source, onClose, rollback, work
 
   // Blame: blame each side's whole file and match by line number
   const [blame, setBlame] = useState<{ key: string; left: BSide | null; right: BSide | null } | null>(null);
-  const blameKey = blameOn ? JSON.stringify(blameSides) : "";
+  const blameHasWorktree = !!blameSides && (blameSides.left?.rev === null || blameSides.right?.rev === null);
+  const blameKey = blameOn ? JSON.stringify([blameSides, blameHasWorktree ? (worktreeRead ?? 0) : 0]) : "";
   useEffect(() => {
-    if (!blameKey) return;
+    if (!blameKey || (blameHasWorktree && worktreeRead === null)) return;
     let live = true;
     Promise.all([blameSide(blameSides?.left), blameSide(blameSides?.right)]).then(([left, right]) => live && setBlame({ key: blameKey, left, right }));
     return () => {
       live = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [blameKey]);
+  }, [blameKey, worktreeRead]);
   const bl = blame?.key === blameKey ? blame : null;
   // Age coloring: 5 levels between the earliest and latest commit times in this file
   const [tMin, tMax] = useMemo(() => {

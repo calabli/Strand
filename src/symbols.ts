@@ -122,6 +122,9 @@ export async function findUsages(name: string, from?: { path: string }): Promise
 // ---------- Import paths ----------
 
 let files: { at: number; set: Set<string> } | null = null;
+export function clearSymbolCache() {
+  files = null;
+}
 async function projectSet(): Promise<Set<string>> {
   if (files && Date.now() - files.at < 15000) return files.set;
   const list = await api.projectFiles();

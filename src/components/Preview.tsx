@@ -301,7 +301,7 @@ function PluginFrame({ plugin, path, rev, reloadKey }: PreviewInput & { plugin: 
 
   useLayoutEffect(() => {
     const onMsg = (e: MessageEvent) => {
-      if (e.source !== frame.current?.contentWindow) return;
+      if (e.origin !== "null" || e.source !== frame.current?.contentWindow) return;
       const m = e.data as { type?: string } | null;
       if (m?.type === "strand:ready") setReady(true);
     };

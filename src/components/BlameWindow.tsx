@@ -31,9 +31,15 @@ export function BlameWindow({ path, rev, onClose, onJump }: { path: string; rev:
   const [total, setTotal] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [ms, setMs] = useState<number | null>(null);
+  const [toks, setToks] = useState<Tok[][] | null>(null);
 
   useEffect(() => {
     let live = true;
+    setLines([]);
+    setTotal(null);
+    setError(null);
+    setMs(null);
+    setToks(null);
     const start = performance.now();
     const add = (p: BlamePage) => {
       const ls = p.lines.map((l) => ({ no: l.no, text: l.text, c: p.commits[l.commit] }));
@@ -62,7 +68,6 @@ export function BlameWindow({ path, rev, onClose, onJump }: { path: string; rev:
 
   // Syntax highlighting: color the whole thing once everything is read (on a background thread)
   const syntax = useSettings().diffSyntax;
-  const [toks, setToks] = useState<Tok[][] | null>(null);
   const loaded = total !== null && lines.length >= total;
   useEffect(() => {
     if (!loaded || !syntax) return;

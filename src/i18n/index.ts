@@ -93,23 +93,36 @@ function fill(s: string, args: unknown[]): string {
   return args.length ? s.replace(/\{(\d+)\}/g, (m, i) => (Number(i) < args.length ? String(args[Number(i)]) : m)) : s;
 }
 
+const hasOwn = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);
+
 /** UI text: the original Chinese is the key, {0} {1} are arguments */
 export function t(zh: string, ...args: unknown[]): string {
   if (lang === "zh") return fill(zh, args);
-  const hit = en[zh];
+  const hit = hasOwn(en, zh) ? en[zh] : undefined;
   if (hit === undefined && import.meta.env.DEV) missing(zh);
   return fill(hit ?? zh, args);
 }
 
 // Templates with placeholders, for translating sentences assembled by the core layer
-let patterns: { re: RegExp; to: string }[] | null = null;
+let patterns: { re: RegExp; to: string; idx: number[] }[] | null = null;
 function compile() {
   const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   patterns = Object.entries(en)
     .filter(([k]) => /\{\d+\}/.test(k))
     // Longer templates first so short templates don't swallow more specific sentences
     .sort((a, b) => b[0].length - a[0].length)
-    .map(([k, v]) => ({ re: new RegExp("^" + k.split(/\{\d+\}/).map(esc).join("([\\s\\S]+?)") + "$"), to: v }));
+    .map(([k, v]) => {
+      const idx: number[] = [];
+      let src = "^";
+      let pos = 0;
+      for (const m of k.matchAll(/\{(\d+)\}/g)) {
+        src += esc(k.slice(pos, m.index)) + "([\\s\\S]+?)";
+        idx.push(Number(m[1]));
+        pos = (m.index ?? 0) + m[0].length;
+      }
+      src += esc(k.slice(pos)) + "$";
+      return { re: new RegExp(src), to: v, idx };
+    });
   return patterns;
 }
 
@@ -117,12 +130,16 @@ function compile() {
 export function tr(text: string | null | undefined, quiet = false): string {
   if (!text) return text ?? "";
   if (lang === "zh" || !/[一-鿿]/.test(text)) return text;
-  const hit = en[text];
+  const hit = hasOwn(en, text) ? en[text] : undefined;
   if (hit !== undefined) return hit;
   for (const p of patterns ?? compile()) {
     const m = p.re.exec(text);
-    // A placeholder's content may itself be a translatable sentence (e.g. an op description), or original text like a commit title
-    if (m) return fill(p.to, m.slice(1).map((x) => tr(x, true)));
+    // Map each capture back to its declared placeholder index (handles repeated or reordered placeholders like {2} ... {2} ... {3})
+    if (m) {
+      const args: unknown[] = [];
+      for (let i = 0; i < p.idx.length; i++) args[p.idx[i]] = tr(m[i + 1], true);
+      return fill(p.to, args);
+    }
   }
   // Several sentences joined together: split on full stops and translate each
   if (/[。；]/.test(text)) {

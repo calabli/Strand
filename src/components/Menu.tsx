@@ -62,6 +62,7 @@ function List({
   const [pos, setPos] = useState({ left: x, top: y });
   const [open, setOpen] = useState<{ i: number; x: number; y: number; flip: number; focus: boolean } | null>(null);
   const hoverTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(hoverTimer.current), []);
 
   // Shift back when it overflows the window; a submenu that doesn't fit on the right goes to the parent menu's left
   useLayoutEffect(() => {

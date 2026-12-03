@@ -38,6 +38,18 @@ const plain = (s: string, ws: boolean | undefined, key?: number) => (ws ? <Ws ke
 /** A syntax-colored run: [start, end, kind] */
 export type Tok = [number, number, string];
 
+const globalFindCache = new WeakMap<RegExp, RegExp>();
+
+function globalFind(re: RegExp): RegExp {
+  let g = globalFindCache.get(re);
+  if (!g) {
+    g = new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g");
+    globalFindCache.set(re, g);
+  }
+  g.lastIndex = 0;
+  return g;
+}
+
 /**
  * Draws one line with several layers of marks: syntax colors (toks), emphasis on parts differing from the paired line (diff ranges), search terms (find), whitespace (ws).
  * All range boundaries are collected to cut the text into small pieces, and each piece gets the tags of the ranges it falls in.
@@ -46,9 +58,9 @@ export function Rich({ t, toks, diff, find, ws }: { t: string; toks?: Tok[] | nu
   if (!t) return null;
   const finds: [number, number][] = [];
   if (find) {
-    const g = new RegExp(find.source, find.flags.includes("g") ? find.flags : find.flags + "g");
+    const g = globalFind(find);
     for (const m of t.matchAll(g)) {
-      if (!m[0]) break;
+      if (!m[0]) continue;
       finds.push([m.index ?? 0, (m.index ?? 0) + m[0].length]);
     }
   }

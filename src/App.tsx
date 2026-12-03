@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ApiError, api, errOf, inTauri, onRepoChanged, openUrl, pickFolder, revealPath, wholeFile } from "./api/commands";
+import { ApiError, api, errOf, inTauri, onPatchDropped, onRepoChanged, openUrl, pickFolder, revealPath, wholeFile } from "./api/commands";
 import { setZoom, stepZoom, ZOOMS, zoomKey, zoomLabel, zoomLevel } from "./zoom";
 import { dirOf, treeOrder, TypeIcon } from "./components/FileRow";
 import { CloneDialog, WorktreeDialog } from "./components/worktreeClone";
@@ -42,8 +42,8 @@ import { CleanBranches, defaultCleanTarget } from "./components/CleanBranches";
 import { LogView } from "./components/LogView";
 import { ConsoleView } from "./components/ConsoleView";
 import { dirtyPaths, isDirty, setDirty, useDirty } from "./editState";
-import { goBack, goForward, jump as navJump, setNavHost, type Place } from "./nav";
-import { fuzzy, projectList, type Loc } from "./symbols";
+import { clearNav, goBack, goForward, jump as navJump, setNavHost, type Place } from "./nav";
+import { clearSymbolCache, fuzzy, projectList, type Loc } from "./symbols";
 import { StatsWindow } from "./components/StatsWindow";
 import { Balloons, NoteHistory } from "./components/Balloons";
 import { notify, type NoteSpec } from "./notify";
@@ -115,6 +115,7 @@ export default function App() {
   const [repo, setRepo] = useState<RepoState | null>(null);
   const repoRef = useRef(repo);
   repoRef.current = repo;
+  const repoGen = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   /** Launching: the repository chosen by the startup setting is still opening, so the welcome page isn't shown yet */
@@ -175,6 +176,8 @@ export default function App() {
   const [tab, setTab] = useState<"log" | "console" | "diff" | "file" | "prs">("log");
   /** Files open in the middle, one tab each (like an IDE's editor tabs); each keeps its own state while another is shown */
   const [files, setFiles] = useState<FileTab[]>([]);
+  const filesRef = useRef(files);
+  filesRef.current = files;
   /** The file tab shown when the "file" tab is active */
   const [fileOpen, setFileOpen] = useState<string | null>(null);
   /** When each file tab was last shown: closing the active tab returns to the most recent one, and past the limit the least recent closes */
@@ -187,25 +190,29 @@ export default function App() {
   const openFile = useCallback(
     (p: string, at?: Omit<NonNullable<FileTab["at"]>, "n">, history = false) => {
       const jump = at ? { ...at, n: Date.now() } : null;
-      setFiles((fs) => {
-        const i = fs.findIndex((f) => f.path === p);
-        if (i >= 0) {
-          const next = [...fs];
-          next[i] = { ...fs[i], at: jump ?? fs[i].at, chain: history || fs[i].chain };
-          return next;
-        }
+      const fs = filesRef.current;
+      const i = fs.findIndex((f) => f.path === p);
+      let next: FileTab[];
+      if (i >= 0) {
+        next = [...fs];
+        next[i] = { ...fs[i], at: jump ?? fs[i].at, chain: history || fs[i].chain };
+      } else {
         // A new tab goes right of the one being shown
         const from = fs.findIndex((f) => f.path === fileOpenRef.current);
-        const next = [...fs];
+        next = [...fs];
         next.splice(from >= 0 ? from + 1 : fs.length, 0, { path: p, at: jump, chain: history });
-        if (next.length <= MAX_FILE_TABS) return next;
-        const used = fileUsed.current;
-        const oldest = next.filter((f) => f.path !== p && !f.pinned).sort((a, b) => (used.get(a.path) ?? 0) - (used.get(b.path) ?? 0))[0];
-        if (!oldest) return next;
-        used.delete(oldest.path);
-        closedRef.current = [...closedRef.current.filter((c) => c !== oldest.path), oldest.path].slice(-30);
-        return next.filter((f) => f !== oldest);
-      });
+        if (next.length > MAX_FILE_TABS) {
+          const used = fileUsed.current;
+          const oldest = next.filter((f) => f.path !== p && !f.pinned && !isDirty(f.path)).sort((a, b) => (used.get(a.path) ?? 0) - (used.get(b.path) ?? 0))[0];
+          if (oldest) {
+            used.delete(oldest.path);
+            closedRef.current = [...closedRef.current.filter((c) => c !== oldest.path), oldest.path].slice(-30);
+            next = next.filter((f) => f !== oldest);
+          }
+        }
+      }
+      filesRef.current = next;
+      setFiles(next);
       showFile(p);
     },
     [showFile],
@@ -228,20 +235,20 @@ export default function App() {
   const closeFiles = useCallback(
     (paths: string[]) => {
       const gone = new Set(paths);
-      setFiles((fs) => {
-        const rest = fs.filter((f) => !gone.has(f.path));
-        gone.forEach((p) => fileUsed.current.delete(p));
-        const closed = fs.filter((f) => gone.has(f.path)).map((f) => f.path);
-        closedRef.current = [...closedRef.current.filter((c) => !gone.has(c)), ...closed].slice(-30);
-        const cur = fileOpenRef.current;
-        if (cur && gone.has(cur)) {
-          const used = fileUsed.current;
-          const back = [...rest].sort((a, b) => (used.get(b.path) ?? 0) - (used.get(a.path) ?? 0))[0];
-          setFileOpen(back?.path ?? null);
-          if (!back) setTab((tb) => (tb === "file" ? "log" : tb));
-        }
-        return rest;
-      });
+      const fs = filesRef.current;
+      const rest = fs.filter((f) => !gone.has(f.path));
+      gone.forEach((p) => fileUsed.current.delete(p));
+      const closed = fs.filter((f) => gone.has(f.path)).map((f) => f.path);
+      closedRef.current = [...closedRef.current.filter((c) => !gone.has(c)), ...closed].slice(-30);
+      filesRef.current = rest;
+      setFiles(rest);
+      const cur = fileOpenRef.current;
+      if (cur && gone.has(cur)) {
+        const used = fileUsed.current;
+        const back = [...rest].sort((a, b) => (used.get(b.path) ?? 0) - (used.get(a.path) ?? 0))[0];
+        setFileOpen(back?.path ?? null);
+        if (!back) setTab((tb) => (tb === "file" ? "log" : tb));
+      }
     },
     [],
   );
@@ -317,10 +324,10 @@ export default function App() {
   /** Clean up merged branches: the target branch, or null when the dialog is closed */
   const [cleanInto, setCleanInto] = useState<string | null>(null);
   const [popup, setPopup] = useState(false);
-  const [dialog, ask] = useDialog();
+  const [dialog, ask, cancelDialog] = useDialog();
   /** Files with unsaved edits (a dot on their tab) */
   const dirtyList = useDirty();
-  /** Ask before throwing away unsaved edits in these files; resolves true when there are none or the user agrees (never when canceled) */
+  /** Ask before throwing away unsaved edits in these files; resolves true when there are none or the user agrees, false when canceled */
   const confirmDiscard = useCallback(
     (paths: string[]) =>
       new Promise<boolean>((resolve) => {
@@ -335,13 +342,14 @@ export default function App() {
             paths.forEach((p) => setDirty(p, false));
             resolve(true);
           },
+          onCancel: () => resolve(false),
         });
       }),
     [ask],
   );
   /** Close file tabs, asking first when one has unsaved edits */
   const closeFilesSafe = useCallback(
-    (paths: string[]) => void confirmDiscard(paths.filter(isDirty)).then(() => closeFiles(paths)),
+    (paths: string[]) => void confirmDiscard(paths.filter(isDirty)).then((ok) => ok && closeFiles(paths)),
     [confirmDiscard, closeFiles],
   );
   // Quitting (⌘Q, the Dock): ask about unsaved edits first, then quit
@@ -395,14 +403,20 @@ export default function App() {
   };
 
   const refreshStatus = useCallback(() => {
+    const gen = repoGen.current;
     api.statusGet().then((value) => {
+      if (gen !== repoGen.current) return;
       setStatus(value);
       setWorktreeRead((n) => n + 1);
-    }, (e) => setError(msgOf(e)));
+    }, (e) => gen === repoGen.current && setError(msgOf(e)));
   }, []);
 
   const refreshRefs = useCallback(() => {
-    api.refsList().then(setRefs, (e) => setError(msgOf(e)));
+    const gen = repoGen.current;
+    api.refsList().then(
+      (r) => gen === repoGen.current && setRefs(r),
+      (e) => gen === repoGen.current && setError(msgOf(e)),
+    );
   }, []);
   const { favs, toggle: toggleFav } = useFavorites(repo?.path ?? null, refs, refreshRefs);
 
@@ -582,19 +596,43 @@ export default function App() {
   const open = useCallback(async (path: string) => {
     // Switching repositories closes the file tabs: unsaved edits would be lost
     if (!(await confirmDiscard(dirtyPaths()))) return;
+    const gen = ++repoGen.current;
     setBusy(true);
     setError(null);
     try {
       const st = await api.repoOpen(path);
+      if (gen !== repoGen.current) return;
       rememberRepo(st.path, st.name);
       setRepo(st);
       setSelected(null);
       diffRequest.current++;
       setTarget(null);
       setDiffTabs([]);
+      filesRef.current = [];
       setFiles([]);
       setFileOpen(null);
       fileUsed.current.clear();
+      closedRef.current = [];
+      clearSymbolCache();
+      clearNav();
+      cancelDialog();
+      setApplying(null);
+      setPatch(null);
+      setPickFiles(null);
+      setCompareBase(null);
+      setCmpLeft(null);
+      setTreeOf(null);
+      setBlame(null);
+      setReflogOpen(false);
+      setRemotesOpen(false);
+      setCleanInto(null);
+      setNewPr(null);
+      setStatsOpen(false);
+      setMaintOpen(false);
+      setHooksOpen(false);
+      setSparseOpen(false);
+      setMenu(null);
+      setUpstreamFor(null);
       setTab("log");
       setStatus(null);
       setRefs(null);
@@ -602,15 +640,22 @@ export default function App() {
       setLogKey(`${st.path}#${Date.now()}`);
       writeLast(path);
       void api.sessionRegister(st.path).catch(() => {});
-      api.statusGet().then(setStatus, (e) => setError(msgOf(e)));
-      api.refsList().then(setRefs, (e) => setError(msgOf(e)));
+      api.statusGet().then(
+        (v) => gen === repoGen.current && setStatus(v),
+        (e) => gen === repoGen.current && setError(msgOf(e)),
+      );
+      api.refsList().then(
+        (r) => gen === repoGen.current && setRefs(r),
+        (e) => gen === repoGen.current && setError(msgOf(e)),
+      );
     } catch (e) {
+      if (gen !== repoGen.current) return;
       setError(e instanceof ApiError ? e.message : String(e));
       writeLast(null);
     } finally {
-      setBusy(false);
+      if (gen === repoGen.current) setBusy(false);
     }
-  }, []);
+  }, [confirmDiscard, cancelDialog]);
 
   useEffect(() => {
     const startup = settings().startup;
@@ -632,31 +677,35 @@ export default function App() {
   };
 
   const reload = useCallback(async () => {
+    const gen = repoGen.current;
     setBusy(true);
     try {
       const st = await api.repoReload();
+      if (gen !== repoGen.current) return;
       setRepo(st);
       setLogKey(`${st.path}#${Date.now()}`);
       refreshStatus();
       refreshRefs();
     } catch (e) {
-      setError(msgOf(e));
+      if (gen === repoGen.current) setError(msgOf(e));
     } finally {
-      setBusy(false);
+      if (gen === repoGen.current) setBusy(false);
     }
   }, [refreshStatus, refreshRefs]);
 
   // File watching says refs changed: right after Strand's own write the core layer sees no change and doesn't re-read, so the log isn't fetched again
   const refreshFromWatch = useCallback(async () => {
+    const gen = repoGen.current;
     try {
       const { state: st, changed } = await api.repoRefresh();
+      if (gen !== repoGen.current) return;
       setRepo(st);
       if (changed) setLogKey(`${st.path}#${Date.now()}`);
       else oplogRefresh.current();
       refreshStatus();
       refreshRefs();
     } catch (e) {
-      setError(msgOf(e));
+      if (gen === repoGen.current) setError(msgOf(e));
     }
   }, [refreshStatus, refreshRefs]);
 
@@ -856,29 +905,17 @@ export default function App() {
   const [cmpLeft, setCmpLeft] = useState<string | null>(null);
   const [reflogOpen, setReflogOpen] = useState(false);
   const [remotesOpen, setRemotesOpen] = useState(false);
-  // Drag a .patch / .diff file into the window: opens the apply patch dialog (the desktop app gets the file path from the system; the browser preview reads the dropped file)
+  // Drag a .patch / .diff file into the window: opens the apply patch dialog (the desktop app reads dropped patch files on the Rust side; the browser preview reads the dropped file)
   const canApplyPatch = !!repo && repo.state === "normal";
   useEffect(() => {
     if (!canApplyPatch) return;
-    const isPatch = (n: string) => /\.(patch|diff)$/i.test(n);
-    const base = (p: string) => p.slice(p.lastIndexOf("/") + 1);
     if (inTauri) {
-      let off: (() => void) | undefined;
-      let dead = false;
-      import("@tauri-apps/api/webview").then(({ getCurrentWebview }) =>
-        getCurrentWebview()
-          .onDragDropEvent((e) => {
-            if (e.payload.type !== "drop") return;
-            const p = e.payload.paths.find(isPatch);
-            if (p) api.fileReadText(p).then((text) => setApplying({ text, name: base(p) }), (err) => setError(msgOf(err)));
-          })
-          .then((u) => (dead ? u() : (off = u))),
+      return onPatchDropped(
+        (f) => setApplying(f),
+        (msg) => setError(msg),
       );
-      return () => {
-        dead = true;
-        off?.();
-      };
     }
+    const isPatch = (n: string) => /\.(patch|diff)$/i.test(n);
     const over = (e: DragEvent) => {
       if (e.dataTransfer?.types.includes("Files")) e.preventDefault();
     };
@@ -1043,6 +1080,7 @@ export default function App() {
   // Availability for the selected commit; with multi-select, whether they can all be cherry-picked
   const [caps, setCaps] = useState<CommitCaps | null>(null);
   const [multi, setMulti] = useState<string[]>([]);
+  const multiSet = useMemo(() => new Set(multi), [multi]);
   const [multiPick, setMultiPick] = useState<Cap | null>(null);
   const anchor = useRef<number | null>(null);
   const selId = selected?.id;
@@ -1167,7 +1205,7 @@ export default function App() {
       setSelected(r.commit);
       setSelectAfterLoad(null);
     }
-  });
+  }, [selectAfterLoad, log.version, log.row]);
 
   // ⌘F / Ctrl+F: focus the log search box
   const logVisible = !!repo && tab === "log" && !(session && !conflictHidden);
@@ -2167,6 +2205,7 @@ export default function App() {
             )}
             <div className="log-col">
             <LogFilterBar
+              key={repo.path}
               ui={ui}
               onChange={setUiCb}
               refs={refs}
@@ -2199,7 +2238,7 @@ export default function App() {
               onClearFilter={() => setUi((u) => ({ ...EMPTY_UI, regex: u.regex, caseSensitive: u.caseSensitive }))}
               highlight={ui.text && ui.searchIn === "message" ? { text: ui.text, regex: ui.regex, caseSensitive: ui.caseSensitive } : undefined}
               selected={selected?.id ?? null}
-              multi={new Set(multi)}
+              multi={multiSet}
               onSelect={pick}
               onOpen={(c) => void diffSelected(c)}
               jump={jump}
@@ -2225,9 +2264,10 @@ export default function App() {
                 }
                 setMulti([]);
                 setSelected(c);
+                const gen = repoGen.current;
                 api.commitCaps(c.id).then(
-                  (cp) => setMenu({ x, y, items: commitMenu(c, cp) }),
-                  () => setMenu({ x, y, items: commitMenu(c, null) }),
+                  (cp) => gen === repoGen.current && setMenu({ x, y, items: commitMenu(c, cp) }),
+                  () => gen === repoGen.current && setMenu({ x, y, items: commitMenu(c, null) }),
                 );
               }}
             />
