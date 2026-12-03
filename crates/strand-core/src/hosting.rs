@@ -376,12 +376,14 @@ pub fn checks(dir: &Path, h: &Hosting, number: u64, head_sha: &str) -> Result<Ch
     if !valid_host(&h.host) || !valid_repo_path(&h.path) {
         return Err(CoreError::new(ErrorCode::InvalidName, "远程地址不对"));
     }
+    if h.kind == HostKind::Github
+        && (!(40..=64).contains(&head_sha.len()) || !head_sha.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(CoreError::new(ErrorCode::InvalidRange, "提交哈希不对"));
+    }
     let token = need_token(dir, h)?;
     match h.kind {
         HostKind::Github => {
-            if !(40..=64).contains(&head_sha.len()) || !head_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(CoreError::new(ErrorCode::InvalidRange, "提交哈希不对"));
-            }
             let v = call(h, &token, "GET", &format!("{}/repos/{}/commits/{}/check-runs?per_page=100", h.api(), h.path, head_sha), None)?;
             Ok(checks_from_github(&v))
         }
