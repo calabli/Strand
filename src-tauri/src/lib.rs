@@ -29,14 +29,58 @@ use windows::WindowSession;
 #[derive(Default)]
 struct AppState {
     repo: Arc<Mutex<Option<Session>>>,
+    /// Lightweight active repository path so background commands (`repo_path`) never block on long `Session` operations
+    current_path: Arc<Mutex<Option<std::path::PathBuf>>>,
+    /// Monotonic generation bumped on every `repo_open` so out-of-order opens and stale watcher events are discarded
+    repo_gen: Arc<std::sync::atomic::AtomicU64>,
     /// File watching for the current repository; replaced when switching repositories, which stops the old one
-    watcher: Mutex<Option<strand_core::watch::Watcher>>,
-    /// Long tasks in progress: cancellation tokens by the frontend's task_id
-    tasks: Mutex<HashMap<String, Cancel>>,
+    watcher: Arc<Mutex<Option<strand_core::watch::Watcher>>>,
+    /// Long tasks in progress: (token_id, cancellation token) by the frontend's task_id
+    tasks: Arc<Mutex<HashMap<String, (u64, Cancel)>>>,
     /// Only one network operation at a time
     net_busy: AtomicBool,
     /// The update found by the last check, kept for installing
     update: Mutex<Option<tauri_plugin_updater::Update>>,
+}
+
+struct TaskGuard {
+    tasks: Arc<Mutex<HashMap<String, (u64, Cancel)>>>,
+    task_id: String,
+    seq: u64,
+    cancel: Cancel,
+    finished: bool,
+}
+
+impl TaskGuard {
+    fn register(state: &AppState, task_id: String) -> CmdResult<Self> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+        let cancel = Cancel::default();
+        let mut t = state.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        if t.contains_key(&task_id) {
+            return Err(CoreError::new(ErrorCode::RepoBusy, "同编号任务还在运行"));
+        }
+        t.insert(task_id.clone(), (seq, cancel.clone()));
+        Ok(Self { tasks: state.tasks.clone(), task_id, seq, cancel, finished: false })
+    }
+    fn cancel(&self) -> Cancel {
+        self.cancel.clone()
+    }
+    fn finish(mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.cancel.cancel();
+        }
+        let mut t = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        if t.get(&self.task_id).is_some_and(|(s, _)| *s == self.seq) {
+            t.remove(&self.task_id);
+        }
+    }
 }
 
 /// The `repo_changed` event the core layer pushes to the frontend (spec §2.2)
@@ -78,33 +122,56 @@ async fn git_check() -> GitInfo {
         .unwrap_or_else(|_| strand_core::git_cli::check())
 }
 
-/// The repository path in the launch arguments: `strand /path/to/repo` opens it directly. Empty when absent.
+/// The repository path in the launch arguments: `strand --repo /path/to/repo` or `strand /path/to/repo`. Empty when absent.
 #[tauri::command]
 fn launch_path() -> Option<String> {
-    std::env::args().skip(1).find(|a| !a.starts_with('-') && std::path::Path::new(a).is_dir())
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        if a == "--repo" {
+            return args.next().filter(|p| std::path::Path::new(p).is_dir());
+        }
+        if !a.starts_with('-') && std::path::Path::new(&a).is_dir() {
+            return Some(a);
+        }
+    }
+    None
 }
 
 /// Open a repository: read the log, compute the graph, return the repository state.
 #[tauri::command]
 async fn repo_open(app: AppHandle, state: State<'_, AppState>, path: String) -> CmdResult<RepoState> {
-    let session = tauri::async_runtime::spawn_blocking(move || {
-        let s = Session::open(path)?;
-        strand_core::console::note(&format!("打开仓库 {}", s.path().display()));
-        Ok::<_, CoreError>(s)
+    let epoch = state.repo_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let repo_arc = state.repo.clone();
+    let path_arc = state.current_path.clone();
+    let watcher_arc = state.watcher.clone();
+    let epoch_arc = state.repo_gen.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let session = Session::open(path)?;
+        strand_core::console::note(&format!("打开仓库 {}", session.path().display()));
+        let st = session.state()?;
+        // Discard stale completion if a newer `repo_open` started while this one was loading
+        if epoch_arc.load(Ordering::SeqCst) != epoch {
+            return Ok(st);
+        }
+        let epoch_check = epoch_arc.clone();
+        // A watch failure doesn't stop anything, there's just no automatic refresh
+        let watcher = strand_core::watch::watch(session.path(), move |scopes| {
+            if epoch_check.load(Ordering::SeqCst) == epoch {
+                let _ = app.emit("repo_changed", RepoChanged { scopes });
+            }
+        })
+        .ok();
+        let mut rg = repo_arc.lock().unwrap_or_else(|e| e.into_inner());
+        if epoch_arc.load(Ordering::SeqCst) != epoch {
+            return Ok(st);
+        }
+        *path_arc.lock().unwrap_or_else(|e| e.into_inner()) = Some(session.path().to_path_buf());
+        *watcher_arc.lock().unwrap_or_else(|e| e.into_inner()) = watcher;
+        *rg = Some(session);
+        Ok::<_, CoreError>(st)
     })
-        .await
-        .map_err(|e| CoreError::git("后台任务异常结束", e))??;
-    let st = session.state()?;
-    // A watch failure doesn't stop anything, there's just no automatic refresh
-    let watcher = strand_core::watch::watch(session.path(), move |scopes| {
-        let _ = app.emit("repo_changed", RepoChanged { scopes });
-    })
-    .ok();
-    if let Ok(mut w) = state.watcher.lock() {
-        *w = watcher;
-    }
-    *state.repo.lock().map_err(|_| CoreError::new(ErrorCode::RepoBusy, "上一个操作还没完成"))? = Some(session);
-    Ok(st)
+    .await
+    .map_err(|e| CoreError::git("后台任务异常结束", e))?
 }
 
 #[tauri::command]
@@ -307,6 +374,23 @@ where
     .await
 }
 
+/// Same as `logged_op_scoped`, computing the label and scope inside the same repository lock to prevent TOCTOU races
+async fn logged_op_scoped_by<T, P, F>(state: &AppState, kind: OpKind, prep: P, f: F) -> CmdResult<Written<T>>
+where
+    T: Send + Serialize + 'static,
+    P: FnOnce(&Session) -> CmdResult<(String, OpScope)> + Send + 'static,
+    F: FnOnce(&mut Session) -> CmdResult<T> + Send + 'static,
+{
+    with_repo(state, move |s| {
+        let (label, scope) = prep(s)?;
+        let r = s.run_op_scoped(&label, kind, &scope, f);
+        s.reload()?;
+        let (result, op) = r?;
+        Ok(Written { result, state: s.state()?, op, note: None })
+    })
+    .await
+}
+
 /// Same as `logged_op`, but the log label needs a repository read first (e.g. to use a commit title)
 async fn logged_op_by<T, L, F>(state: &AppState, kind: OpKind, label: L, f: F) -> CmdResult<Written<T>>
 where
@@ -468,9 +552,11 @@ struct TaskProgress {
 }
 
 fn repo_path(state: &AppState) -> CmdResult<std::path::PathBuf> {
-    let g = state.repo.lock().map_err(|_| CoreError::new(ErrorCode::RepoBusy, "上一个操作还没完成"))?;
-    g.as_ref()
-        .map(|s| s.path().to_path_buf())
+    state
+        .current_path
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
         .ok_or_else(|| CoreError::new(ErrorCode::NoRepo, "还没有打开仓库"))
 }
 
@@ -503,48 +589,54 @@ where
     T: Send + Serialize + 'static,
     F: FnOnce(&std::path::Path, &Cancel, &dyn Fn(remote::Progress)) -> CmdResult<T> + Send + 'static,
 {
-    let guard = acquire_net(state)?;
-    net_task_with(app, state, guard, task_id, log, f).await
+    let _guard = acquire_net(state)?;
+    let task_guard = TaskGuard::register(state, task_id.clone())?;
+    let path = repo_path(state)?;
+    net_task_with(app, state, task_guard, path, task_id, log, f).await
 }
 
-async fn net_task_with<T, F>(app: AppHandle, state: &AppState, guard: NetBusyGuard<'_>, task_id: String, log: NetLog, f: F) -> CmdResult<Written<T>>
+async fn net_task_with<T, F>(
+    app: AppHandle,
+    state: &AppState,
+    task_guard: TaskGuard,
+    orig_path: std::path::PathBuf,
+    task_id: String,
+    log: NetLog,
+    f: F,
+) -> CmdResult<Written<T>>
 where
     T: Send + Serialize + 'static,
     F: FnOnce(&std::path::Path, &Cancel, &dyn Fn(remote::Progress)) -> CmdResult<T> + Send + 'static,
 {
-    let cancel = Cancel::default();
-    if let Ok(mut t) = state.tasks.lock() {
-        t.insert(task_id.clone(), cancel.clone());
-    }
-    let path = repo_path(state);
-    let orig_path = path.as_ref().ok().cloned();
+    let cancel = task_guard.cancel();
     let tid = task_id.clone();
-    let result = match path {
-        Err(e) => Err(e),
-        Ok(path) => tauri::async_runtime::spawn_blocking(move || {
-            let last = Mutex::new(Instant::now() - Duration::from_secs(1));
-            let progress = |p: remote::Progress| {
-                let mut l = last.lock().unwrap();
-                if l.elapsed() >= Duration::from_millis(100) {
-                    *l = Instant::now();
-                    let _ = app.emit("task_progress", TaskProgress { task_id: tid.clone(), text: p.text, percent: p.percent });
-                }
-            };
-            f(&path, &cancel, &progress)
-        })
-        .await
-        .map_err(|e| CoreError::git("后台任务异常结束", e))
-        .and_then(|r| r),
-    };
-    if let Ok(mut t) = state.tasks.lock() {
-        t.remove(&task_id);
-    }
-    drop(guard);
-    // Refresh once on success or failure: a pull may stop in a conflict, a fetch updates remote branches
+    let run_path = orig_path.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let last = Mutex::new(Instant::now() - Duration::from_secs(1));
+        let progress = |p: remote::Progress| {
+            let mut l = last.lock().unwrap_or_else(|e| e.into_inner());
+            if l.elapsed() >= Duration::from_millis(100) {
+                *l = Instant::now();
+                let _ = app.emit("task_progress", TaskProgress { task_id: tid.clone(), text: p.text, percent: p.percent });
+            }
+        };
+        f(&run_path, &cancel, &progress)
+    })
+    .await
+    .map_err(|e| CoreError::git("后台任务异常结束", e))
+    .and_then(|r| r);
+    task_guard.finish();
+    // Keep `_guard` (net_busy) held until post-network unshelve/oplog/reload finishes so concurrent pulls can't race on `pull-shelf`
     let ok = result.is_ok();
     let (st, op, note) = with_repo(state, move |s| {
-        if orig_path.as_deref().is_some_and(|p| p != s.path()) {
-            // The user switched repositories while the network task was running; don't apply post-steps to the new repo
+        if orig_path != s.path() {
+            // The user switched repositories while the network task was running: finalize pull unshelve/oplog on the original repo without touching the new one
+            if let NetLog::Pull(label, before) = log
+                && let Ok(mut orig) = Session::open(&orig_path)
+            {
+                let _ = orig.pull_unshelve();
+                let _ = orig.op_end(&label, OpKind::Pull, *before);
+            }
             return Ok((s.state()?, None, None));
         }
         // When the pull ends (not stopped in a conflict), restore the changes auto-shelved before it, then write the op log (spec §7.2)
@@ -610,7 +702,7 @@ fn session_restore(app: AppHandle, reopen: bool) -> Option<String> {
 /// Quit after the window has dealt with unsaved edits; the open repository comes back on the next launch
 #[tauri::command]
 fn app_quit(app: AppHandle) {
-    app.state::<WindowSession>().quitting.store(true, Ordering::SeqCst);
+    app.state::<WindowSession>().prepare_exit(&app);
     app.exit(0);
 }
 
@@ -631,11 +723,12 @@ fn notify(app: AppHandle, title: String, body: String) -> CmdResult<()> {
 /// repository, watcher and undo history (on macOS it shows as a second Strand in the Dock)
 #[tauri::command]
 fn open_new_window(path: String) -> CmdResult<()> {
-    if !std::path::Path::new(&path).is_dir() {
+    let target = std::fs::canonicalize(&path).map_err(|_| CoreError::new(ErrorCode::NotFound, format!("找不到文件夹 {path}")))?;
+    if !target.is_dir() {
         return Err(CoreError::new(ErrorCode::NotFound, format!("找不到文件夹 {path}")));
     }
     let exe = std::env::current_exe().map_err(|e| CoreError::git("打开新窗口失败", e))?;
-    std::process::Command::new(exe).arg(&path).spawn().map_err(|e| CoreError::git("打开新窗口失败", e))?;
+    std::process::Command::new(exe).arg("--repo").arg(&target).spawn().map_err(|e| CoreError::git("打开新窗口失败", e))?;
     Ok(())
 }
 
@@ -654,13 +747,19 @@ async fn file_reveal(state: State<'_, AppState>, path: String) -> CmdResult<()> 
     tauri_plugin_opener::reveal_item_in_dir(&full).map_err(|e| CoreError::git("在文件管理器中显示失败", e))
 }
 
-/// Open a worktree file with its default application. Apps, scripts and installers are revealed in the file manager
+/// Open a worktree file with its default application. Apps, scripts, installers and symlinks are revealed in the file manager
 /// instead, so opening never runs anything; returns false in that case
 #[tauri::command]
 async fn file_open(state: State<'_, AppState>, path: String) -> CmdResult<bool> {
     let rel = path.clone();
-    let full = with_repo(&state, move |s| s.worktree_file(&path)).await?;
-    if strand_core::file_history::runs_when_opened(&rel) {
+    let (full, is_symlink) = with_repo(&state, move |s| {
+        let full = s.worktree_file(&path)?;
+        let raw = s.path().join(&path);
+        let is_symlink = std::fs::symlink_metadata(&raw).is_ok_and(|m| m.file_type().is_symlink());
+        Ok((full, is_symlink))
+    })
+    .await?;
+    if is_symlink || strand_core::file_history::runs_when_opened(&rel) || strand_core::file_history::runs_when_opened(&full.to_string_lossy()) {
         tauri_plugin_opener::reveal_item_in_dir(&full).map_err(|e| CoreError::git("在文件管理器中显示失败", e))?;
         return Ok(false);
     }
@@ -671,20 +770,23 @@ async fn file_open(state: State<'_, AppState>, path: String) -> CmdResult<bool> 
 /// Open a terminal in the repository folder: Terminal on macOS, Windows Terminal (or Command Prompt) on Windows,
 /// the system's default terminal on Linux
 #[tauri::command]
-fn repo_terminal(state: State<'_, AppState>) -> CmdResult<()> {
+async fn repo_terminal(state: State<'_, AppState>) -> CmdResult<()> {
     let dir = repo_path(&state)?;
-    let fail = |e: std::io::Error| CoreError::git("打开终端失败", e);
-    #[cfg(target_os = "macos")]
-    std::process::Command::new("open").arg("-a").arg("Terminal").arg(&dir).spawn().map_err(fail)?;
-    #[cfg(target_os = "windows")]
-    {
-        if std::process::Command::new("wt").args(["-d", "."]).current_dir(&dir).spawn().is_err() {
-            std::process::Command::new("cmd").args(["/C", "start", "cmd"]).current_dir(&dir).spawn().map_err(fail)?;
+    blocking(move || {
+        let fail = |e: std::io::Error| CoreError::git("打开终端失败", e);
+        #[cfg(target_os = "macos")]
+        std::process::Command::new("open").arg("-a").arg("Terminal").arg(&dir).spawn().map_err(fail)?;
+        #[cfg(target_os = "windows")]
+        {
+            if std::process::Command::new("wt").args(["-d", "."]).current_dir(&dir).spawn().is_err() {
+                std::process::Command::new("cmd").args(["/C", "start", "cmd"]).current_dir(&dir).spawn().map_err(fail)?;
+            }
         }
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    std::process::Command::new("x-terminal-emulator").current_dir(&dir).spawn().map_err(fail)?;
-    Ok(())
+        #[cfg(all(unix, not(target_os = "macos")))]
+        std::process::Command::new("x-terminal-emulator").current_dir(&dir).spawn().map_err(fail)?;
+        Ok(())
+    })
+    .await
 }
 
 /// Local branches whose commits are all in `into` (clean up merged branches)
@@ -758,10 +860,12 @@ async fn sparse_dirs(state: State<'_, AppState>) -> CmdResult<Vec<strand_core::s
 /// Check out only these folders (empty: everything again); refreshes the repository afterwards
 #[tauri::command]
 async fn sparse_set(state: State<'_, AppState>, dirs: Vec<String>) -> CmdResult<strand_core::sparse::SparseState> {
-    let path = repo_path(&state)?;
-    let r = blocking(move || if dirs.is_empty() { strand_core::sparse::disable(&path) } else { strand_core::sparse::set(&path, &dirs) }).await?;
-    with_repo(&state, |s| s.reload()).await?;
-    Ok(r)
+    with_repo(&state, move |s| {
+        let r = if dirs.is_empty() { strand_core::sparse::disable(s.path())? } else { strand_core::sparse::set(s.path(), &dirs)? };
+        s.reload()?;
+        Ok(r)
+    })
+    .await
 }
 
 // ---------- Git hooks ----------
@@ -888,7 +992,7 @@ async fn lfs_pull(app: AppHandle, state: State<'_, AppState>, task_id: String) -
 
 #[tauri::command]
 fn task_cancel(state: State<'_, AppState>, task_id: String) {
-    if let Some(c) = state.tasks.lock().ok().and_then(|t| t.get(&task_id).cloned()) {
+    if let Some((_, c)) = state.tasks.lock().unwrap_or_else(|e| e.into_inner()).get(&task_id).cloned() {
         c.cancel();
     }
 }
@@ -919,15 +1023,13 @@ fn short_path(p: &str) -> String {
 /// Clone into dest (full path); progress is pushed via task_progress and task_cancel cancels it. No repository needs to be open.
 #[tauri::command]
 async fn repo_clone(app: AppHandle, state: State<'_, AppState>, task_id: String, url: String, dest: String, sparse: Option<bool>) -> CmdResult<String> {
-    let cancel = Cancel::default();
-    if let Ok(mut t) = state.tasks.lock() {
-        t.insert(task_id.clone(), cancel.clone());
-    }
+    let task_guard = TaskGuard::register(&state, task_id.clone())?;
+    let cancel = task_guard.cancel();
     let tid = task_id.clone();
     let r = tauri::async_runtime::spawn_blocking(move || {
         let last = Mutex::new(Instant::now() - Duration::from_secs(1));
         let progress = |p: remote::Progress| {
-            let mut l = last.lock().unwrap();
+            let mut l = last.lock().unwrap_or_else(|e| e.into_inner());
             if l.elapsed() >= Duration::from_millis(100) {
                 *l = Instant::now();
                 let _ = app.emit("task_progress", TaskProgress { task_id: tid.clone(), text: p.text, percent: p.percent });
@@ -939,9 +1041,7 @@ async fn repo_clone(app: AppHandle, state: State<'_, AppState>, task_id: String,
     .await
     .map_err(|e| CoreError::git("后台任务异常结束", e))
     .and_then(|r| r);
-    if let Ok(mut t) = state.tasks.lock() {
-        t.remove(&task_id);
-    }
+    task_guard.finish();
     r
 }
 
@@ -974,11 +1074,9 @@ async fn checks_run(
     kind: strand_core::checks::CheckKind,
     files: Vec<String>,
 ) -> CmdResult<strand_core::checks::CheckRun> {
+    let task_guard = TaskGuard::register(&state, task_id)?;
+    let cancel = task_guard.cancel();
     let path = repo_path(&state)?;
-    let cancel = Cancel::default();
-    if let Ok(mut t) = state.tasks.lock() {
-        t.insert(task_id.clone(), cancel.clone());
-    }
     let r = tauri::async_runtime::spawn_blocking(move || {
         let c = strand_core::checks::config(&path).config;
         let cmd = match kind {
@@ -990,9 +1088,7 @@ async fn checks_run(
     .await
     .map_err(|e| CoreError::git("后台任务异常结束", e))
     .and_then(|r| r);
-    if let Ok(mut t) = state.tasks.lock() {
-        t.remove(&task_id);
-    }
+    task_guard.finish();
     r
 }
 
@@ -1014,27 +1110,27 @@ async fn remote_fetch(app: AppHandle, state: State<'_, AppState>, task_id: Strin
 
 #[tauri::command]
 async fn remote_pull(app: AppHandle, state: State<'_, AppState>, task_id: String, mode: PullMode, fetched: Option<bool>) -> CmdResult<Written<PullResult>> {
-    // Acquire net_busy before auto-shelving, so a rejected concurrent pull never leaves worktree changes shelved
-    let guard = acquire_net(&state)?;
+    // Acquire net_busy and register task_id before auto-shelving so a concurrent pull is rejected and early cancel works
+    let _guard = acquire_net(&state)?;
+    let task_guard = TaskGuard::register(&state, task_id.clone())?;
     // fetched: the UI just fetched and showed the pull summary panel (spec §7.2), so don't fetch again here
     let fetch = !fetched.unwrap_or(false);
-    // Snapshot before auto-shelving: undoing this pull returns worktree changes to how they were before the pull
-    let (before, branch) = with_repo(&state, |s| {
+    // Snapshot and capture the repository path in the same lock so a concurrent `repo_open` can never cross repos
+    let (orig_path, before, branch) = with_repo(&state, |s| {
         let before = s.snapshot()?;
         s.pull_shelve()?;
-        Ok((before, s.state()?.head.branch.unwrap_or_default()))
+        Ok((s.path().to_path_buf(), before, s.state()?.head.branch.unwrap_or_default()))
     })
     .await?;
     let label = if matches!(mode, PullMode::Rebase) { format!("拉取 {branch}（变基）") } else { format!("拉取 {branch}") };
     let log = NetLog::Pull(label, Box::new(before));
-    net_task_with(app, &state, guard, task_id, log, move |p, c, pr| remote::pull_with(p, mode, fetch, c, pr)).await
+    net_task_with(app, &state, task_guard, orig_path, task_id, log, move |p, c, pr| remote::pull_with(p, mode, fetch, c, pr)).await
 }
 
 /// Pull dry run (spec §7.2): merge once in memory using the last fetch's result, without changing the repository or using the network
 #[tauri::command]
 async fn remote_pull_preview(state: State<'_, AppState>, mode: PullMode) -> CmdResult<remote::PullPreview> {
-    let dirty = with_repo(&state, |s| Ok(s.status()?.changes.len() as u32)).await?;
-    let path = repo_path(&state)?;
+    let (path, dirty) = with_repo(&state, |s| Ok((s.path().to_path_buf(), s.status()?.changes.len() as u32))).await?;
     let mut p = tauri::async_runtime::spawn_blocking(move || remote::pull_preview(&path, mode))
         .await
         .map_err(|e| CoreError::git("后台任务异常结束", e))??;
@@ -1052,13 +1148,15 @@ async fn remote_push_preview(state: State<'_, AppState>, to: Option<String>, rem
 
 #[tauri::command]
 async fn remote_push(app: AppHandle, state: State<'_, AppState>, task_id: String, force: bool, tags: bool, to: Option<String>, remote: Option<String>) -> CmdResult<Written<()>> {
-    let branch = with_repo(&state, |s| Ok(s.state()?.head.branch.unwrap_or_default())).await?;
+    let _guard = acquire_net(&state)?;
+    let task_guard = TaskGuard::register(&state, task_id.clone())?;
+    let (orig_path, branch) = with_repo(&state, |s| Ok((s.path().to_path_buf(), s.state()?.head.branch.unwrap_or_default()))).await?;
     let log = NetLog::Push(match &to {
         Some(id) => format!("推送 {branch} 到 {} 为止", id.chars().take(7).collect::<String>()),
         None if force => format!("强制推送 {branch}"),
         None => format!("推送 {branch}"),
     });
-    net_task(app, &state, task_id, log, move |p, c, pr| remote::push(p, &PushOptions { force, tags, to, remote }, c, pr)).await
+    net_task_with(app, &state, task_guard, orig_path, task_id, log, move |p, c, pr| remote::push(p, &PushOptions { force, tags, to, remote }, c, pr)).await
 }
 
 /// Push one tag (spec §6.5, §7.4)
@@ -1344,21 +1442,38 @@ fn preview_plugins_open(app: AppHandle) -> CmdResult<()> {
 }
 
 /// Serves plugin pages at strand-plugin://localhost/<id>/<file> (http://strand-plugin.localhost/... on Windows).
-/// Only files inside that plugin's folder; every page gets a policy with no network access.
+/// Only files inside that plugin's folder; every page gets a per-plugin policy with no network access.
 fn plugin_protocol(app: &AppHandle, req: &tauri::http::Request<Vec<u8>>) -> tauri::http::Response<Vec<u8>> {
     let not_found = || tauri::http::Response::builder().status(404).body(Vec::new()).unwrap_or_default();
+    if req.method() != tauri::http::Method::GET {
+        return not_found();
+    }
+    let expected_host = if cfg!(windows) { "strand-plugin.localhost" } else { "localhost" };
+    if req.uri().host() != Some(expected_host) {
+        return not_found();
+    }
     let Ok(root) = plugins_dir(app) else { return not_found() };
     let raw = req.uri().path();
     let path = percent_decode(raw);
+    let Some(plugin_id) = path.trim_start_matches('/').split('/').next().filter(|s| !s.is_empty()) else { return not_found() };
     let Some(file) = strand_core::preview::plugin_file(&root, &path) else { return not_found() };
+    let Ok(meta) = std::fs::metadata(&file) else { return not_found() };
+    if !meta.is_file() || meta.len() > 20 << 20 {
+        return not_found();
+    }
     let Ok(body) = std::fs::read(&file) else { return not_found() };
-    let own = if cfg!(windows) { "http://strand-plugin.localhost" } else { "strand-plugin:" };
+    let own = if cfg!(windows) {
+        format!("http://strand-plugin.localhost/{plugin_id}/")
+    } else {
+        format!("strand-plugin://localhost/{plugin_id}/")
+    };
     let csp = format!(
-        "default-src 'none'; script-src {own} 'unsafe-inline' 'wasm-unsafe-eval'; style-src {own} 'unsafe-inline'; img-src {own} data: blob:; font-src {own} data:; media-src blob: data:; worker-src blob:"
+        "default-src 'none'; base-uri 'none'; form-action 'none'; script-src {own} 'unsafe-inline' 'wasm-unsafe-eval'; style-src {own} 'unsafe-inline'; img-src {own} data: blob:; font-src {own} data:; media-src blob: data:; worker-src blob:"
     );
     tauri::http::Response::builder()
         .header("Content-Type", strand_core::preview::mime_of(&file))
         .header("Content-Security-Policy", csp)
+        .header("X-Content-Type-Options", "nosniff")
         .header("Cache-Control", "no-store")
         .body(body)
         .unwrap_or_else(|_| not_found())
@@ -1413,11 +1528,14 @@ async fn paste_markdown_image(state: State<'_, AppState>, request: tauri::ipc::R
 #[tauri::command]
 async fn file_history(state: State<'_, AppState>, path: String) -> CmdResult<strand_core::file_history::FileHistory> {
     let dir = repo_path(&state)?;
-    let mut h = tauri::async_runtime::spawn_blocking(move || strand_core::file_history::history_at(&dir, &path))
+    let dir2 = dir.clone();
+    let mut h = tauri::async_runtime::spawn_blocking(move || strand_core::file_history::history_at(&dir2, &path))
         .await
         .map_err(|e| CoreError::git("后台任务异常结束", e))??;
     with_repo(&state, move |s| {
-        s.fill_versions(&mut h);
+        if s.path() == dir {
+            s.fill_versions(&mut h);
+        }
         Ok(h)
     })
     .await
@@ -1444,25 +1562,72 @@ async fn project_search(state: State<'_, AppState>, text: String, regex: bool, c
         .map_err(|e| CoreError::git("后台任务异常结束", e))?
 }
 
-/// Write text to the path the user picked in the system save dialog (for saving patches)
-#[tauri::command]
-async fn file_save(path: String, text: String) -> CmdResult<()> {
-    tauri::async_runtime::spawn_blocking(move || std::fs::write(&path, text))
-        .await
-        .map_err(|e| CoreError::git("后台任务异常结束", e))?
-        .map_err(|e| CoreError::git("保存文件失败", e))
+const MAX_PATCH_FILE_BYTES: u64 = 20 << 20;
+
+#[derive(Clone, Serialize)]
+struct PatchFileText {
+    text: String,
+    name: String,
 }
 
-/// Read a text file (a chosen patch file, a patch dragged into the window); at most 20 MB
+fn read_bounded_text(path: &std::path::Path) -> CmdResult<PatchFileText> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path).map_err(|e| CoreError::git("读取文件失败", e))?;
+    if !meta.is_file() {
+        return Err(CoreError::new(ErrorCode::InvalidRange, "只能读取普通文件"));
+    }
+    if meta.len() > MAX_PATCH_FILE_BYTES {
+        return Err(CoreError::new(ErrorCode::InvalidRange, "文件太大（超过 20 MB）"));
+    }
+    let f = std::fs::File::open(path).map_err(|e| CoreError::git("读取文件失败", e))?;
+    let mut b = Vec::new();
+    f.take(MAX_PATCH_FILE_BYTES + 1).read_to_end(&mut b).map_err(|e| CoreError::git("读取文件失败", e))?;
+    if b.len() as u64 > MAX_PATCH_FILE_BYTES {
+        return Err(CoreError::new(ErrorCode::InvalidRange, "文件太大（超过 20 MB）"));
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    Ok(PatchFileText { text: String::from_utf8_lossy(&b).into_owned(), name })
+}
+
+/// Save patch text via the native system save dialog (the destination path never crosses IPC from the WebView)
 #[tauri::command]
-async fn file_read_text(path: String) -> CmdResult<String> {
+async fn patch_save_dialog(app: AppHandle, default_name: String, text: String, title: String, filter_name: String) -> CmdResult<bool> {
+    use tauri_plugin_dialog::DialogExt;
     tauri::async_runtime::spawn_blocking(move || {
-        let meta = std::fs::metadata(&path).map_err(|e| CoreError::git("读取文件失败", e))?;
-        if meta.len() > 20 << 20 {
-            return Err(CoreError::new(strand_core::ErrorCode::InvalidRange, "文件太大（超过 20 MB）"));
-        }
-        let b = std::fs::read(&path).map_err(|e| CoreError::git("读取文件失败", e))?;
-        Ok(String::from_utf8_lossy(&b).into_owned())
+        let Some(fp) = app
+            .dialog()
+            .file()
+            .set_file_name(&default_name)
+            .set_title(&title)
+            .add_filter(&filter_name, &["patch", "diff"])
+            .blocking_save_file()
+        else {
+            return Ok(false);
+        };
+        let path = fp.into_path().map_err(|e| CoreError::git("保存文件失败", e))?;
+        std::fs::write(&path, text).map_err(|e| CoreError::git("保存文件失败", e))?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| CoreError::git("后台任务异常结束", e))?
+}
+
+/// Pick and read a patch file via the native system open dialog (at most 20 MB; no arbitrary path IPC)
+#[tauri::command]
+async fn patch_open_dialog(app: AppHandle, title: String, filter_name: String) -> CmdResult<Option<PatchFileText>> {
+    use tauri_plugin_dialog::DialogExt;
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(fp) = app
+            .dialog()
+            .file()
+            .set_title(&title)
+            .add_filter(&filter_name, &["patch", "diff", "txt"])
+            .blocking_pick_file()
+        else {
+            return Ok(None);
+        };
+        let path = fp.into_path().map_err(|e| CoreError::git("读取文件失败", e))?;
+        read_bounded_text(&path).map(Some)
     })
     .await
     .map_err(|e| CoreError::git("后台任务异常结束", e))?
@@ -1532,12 +1697,21 @@ async fn patch_apply(state: State<'_, AppState>, text: String, commit: bool) -> 
 /// Cherry-pick or revert only some files of a commit, leaving the result in the worktree (no commit)
 #[tauri::command]
 async fn commit_files_apply(state: State<'_, AppState>, id: String, paths: Vec<String>, revert: bool) -> CmdResult<Written<()>> {
-    let title = with_repo(&state, { let id = id.clone(); move |s| Ok(title_of(s, &id)) }).await?;
-    let what = if paths.len() == 1 { paths[0].clone() } else { format!("{} 个文件", paths.len()) };
-    let label = if revert { format!("还原{title}里的 {what}") } else { format!("拣选{title}里的 {what}") };
-    // Snapshots only cover tracked files: a cherry-pick may create files, so record these paths too so undo can delete them
-    let scope = OpScope { files: paths.clone(), ..Default::default() };
-    logged_op_scoped(&state, label, OpKind::Other, scope, move |s| s.commit_files_apply(&id, &paths, revert)).await
+    let id2 = id.clone();
+    let paths2 = paths.clone();
+    logged_op_scoped_by(
+        &state,
+        OpKind::Other,
+        move |s| {
+            let title = title_of(s, &id2);
+            let what = if paths2.len() == 1 { paths2[0].clone() } else { format!("{} 个文件", paths2.len()) };
+            let label = if revert { format!("还原{title}里的 {what}") } else { format!("拣选{title}里的 {what}") };
+            // Snapshots only cover tracked files: a cherry-pick may create files, so record these paths too so undo can delete them
+            Ok((label, OpScope { files: paths2, ..Default::default() }))
+        },
+        move |s| s.commit_files_apply(&id, &paths, revert),
+    )
+    .await
 }
 
 /// Replace a worktree file with its content at a revision
@@ -1592,29 +1766,37 @@ async fn untracked_ignore(state: State<'_, AppState>, path: String) -> CmdResult
     logged_op_scoped(&state, format!("把 {path} 加入忽略规则"), OpKind::Other, scope, move |s| s.untracked_ignore(&path)).await
 }
 
-/// Delete an untracked file: moved to the Trash and recoverable from there (not recorded in the op log)
 /// Move every untracked file to the trash in one step (undo brings them back)
 #[tauri::command]
 async fn untracked_delete_all(state: State<'_, AppState>) -> CmdResult<Written<Vec<String>>> {
-    let files = with_repo(&state, |s| Ok(s.status()?.untracked)).await?;
-    let label = format!("把 {} 个未跟踪的文件移到废纸篓", files.len());
-    let scope = OpScope { files, ..Default::default() };
-    logged_op_scoped(&state, label, OpKind::Other, scope, |s| s.untracked_delete_all()).await
+    logged_op_scoped_by(
+        &state,
+        OpKind::Other,
+        |s| {
+            let files = s.status()?.untracked;
+            let label = format!("把 {} 个未跟踪的文件移到废纸篓", files.len());
+            Ok((label, OpScope { files, ..Default::default() }))
+        },
+        |s| s.untracked_delete_all(),
+    )
+    .await
 }
 
 /// Create a branch where a stash was made and bring the stash back there (git stash branch)
 #[tauri::command]
 async fn stash_branch(state: State<'_, AppState>, index: usize, name: String) -> CmdResult<Written<()>> {
-    let (label, files) = with_repo(&state, {
-        let name = name.clone();
+    let name2 = name.clone();
+    logged_op_scoped_by(
+        &state,
+        OpKind::Stash,
         move |s| {
             let m = s.stash_list().ok().and_then(|l| l.into_iter().find(|e| e.index == index)).map(|e| short(&e.message)).unwrap_or_default();
-            Ok((format!("从贮藏“{m}”新建分支 {name}"), s.stash_untracked_files(index).unwrap_or_default()))
-        }
-    })
-    .await?;
-    let scope = OpScope { files, ..Default::default() };
-    logged_op_scoped(&state, label, OpKind::Stash, scope, move |s| s.stash_branch(index, &name)).await
+            let files = s.stash_untracked_files(index).unwrap_or_default();
+            Ok((format!("从贮藏“{m}”新建分支 {name2}"), OpScope { files, ..Default::default() }))
+        },
+        move |s| s.stash_branch(index, &name),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1658,24 +1840,35 @@ async fn stash_files(state: State<'_, AppState>, index: usize) -> CmdResult<Vec<
 #[tauri::command]
 async fn stash_push(state: State<'_, AppState>, message: Option<String>, include_untracked: Option<bool>) -> CmdResult<Written<()>> {
     let with_untracked = include_untracked.unwrap_or(false);
-    // Snapshots only cover tracked files: record the untracked ones too so undo puts them back
-    let files = if with_untracked { with_repo(&state, |s| Ok(s.status()?.untracked)).await? } else { Vec::new() };
-    let scope = OpScope { files, ..Default::default() };
     let label = if with_untracked { "贮藏改动（含未跟踪的文件）" } else { "贮藏改动" };
-    logged_op_scoped(&state, label.into(), OpKind::Stash, scope, move |s| s.stash_push(message.as_deref(), with_untracked)).await
+    logged_op_scoped_by(
+        &state,
+        OpKind::Stash,
+        move |s| {
+            // Snapshots only cover tracked files: record the untracked ones too so undo puts them back
+            let files = if with_untracked { s.status()?.untracked } else { Vec::new() };
+            Ok((label.into(), OpScope { files, ..Default::default() }))
+        },
+        move |s| s.stash_push(message.as_deref(), with_untracked),
+    )
+    .await
 }
 
 /// Restore a stash: `drop` true restores and deletes (pop), otherwise restores and keeps (apply)
 #[tauri::command]
 async fn stash_apply(state: State<'_, AppState>, index: usize, drop: bool) -> CmdResult<Written<()>> {
-    // Untracked files the stash brings back: recorded so undo removes them again
-    let (label, files) = with_repo(&state, move |s| {
-        let m = s.stash_list().ok().and_then(|l| l.into_iter().find(|e| e.index == index)).map(|e| short(&e.message)).unwrap_or_default();
-        Ok((format!("{}贮藏“{m}”", if drop { "取回" } else { "应用" }), s.stash_untracked_files(index).unwrap_or_default()))
-    })
-    .await?;
-    let scope = OpScope { files, ..Default::default() };
-    logged_op_scoped(&state, label, OpKind::Stash, scope, move |s| s.stash_apply(index, drop)).await
+    logged_op_scoped_by(
+        &state,
+        OpKind::Stash,
+        move |s| {
+            // Untracked files the stash brings back: recorded so undo removes them again
+            let m = s.stash_list().ok().and_then(|l| l.into_iter().find(|e| e.index == index)).map(|e| short(&e.message)).unwrap_or_default();
+            let files = s.stash_untracked_files(index).unwrap_or_default();
+            Ok((format!("{}贮藏“{m}”", if drop { "取回" } else { "应用" }), OpScope { files, ..Default::default() }))
+        },
+        move |s| s.stash_apply(index, drop),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1700,37 +1893,46 @@ async fn shelf_list(state: State<'_, AppState>) -> CmdResult<Vec<ShelfEntry>> {
 #[tauri::command]
 async fn shelf_save(state: State<'_, AppState>, name: String, paths: Vec<String>) -> CmdResult<Written<ShelfEntry>> {
     let label = if name.trim().is_empty() { "搁置改动".to_string() } else { format!("搁置“{}”", short(name.trim())) };
-    // Untracked files being shelved are removed from the worktree: record them so undo brings them back
     let p2 = paths.clone();
-    let files = with_repo(&state, move |s| Ok(s.status()?.untracked.into_iter().filter(|u| p2.contains(u)).collect::<Vec<_>>())).await?;
-    let scope = OpScope { files, ..Default::default() };
-    logged_op_scoped(&state, label, OpKind::Shelf, scope, move |s| s.shelf_save(&name, &paths)).await
+    logged_op_scoped_by(
+        &state,
+        OpKind::Shelf,
+        move |s| {
+            // Untracked files being shelved are removed from the worktree: record them so undo brings them back
+            let files: Vec<String> = s.status()?.untracked.into_iter().filter(|u| p2.contains(u)).collect();
+            Ok((label, OpScope { files, ..Default::default() }))
+        },
+        move |s| s.shelf_save(&name, &paths),
+    )
+    .await
 }
 
 #[tauri::command]
 async fn shelf_restore(state: State<'_, AppState>, id: u64, paths: Option<Vec<String>>) -> CmdResult<Written<()>> {
     let some = paths.as_ref().map(|p| p.len());
-    // Added files the entry brings back (including once-untracked ones): recorded so undo removes them again
     let p2 = paths.clone();
-    let (label, files) = with_repo(&state, move |s| {
-        let entry = s.shelf_list().ok().and_then(|l| l.into_iter().find(|e| e.id == id));
-        let n = entry.as_ref().map(|e| e.name.clone()).unwrap_or_default();
-        let label = match some {
-            // Restore only some files (spec §4.9)
-            Some(k) => format!("从搁置“{}”取回 {k} 个文件", short(&n)),
-            None => format!("取回搁置“{}”", short(&n)),
-        };
-        let added = entry
-            .map(|e| e.files.into_iter().filter(|f| f.status == strand_core::model::FileStatus::A).map(|f| f.path).filter(|f| p2.as_ref().is_none_or(|p| p.contains(f))).collect())
-            .unwrap_or_default();
-        Ok((label, added))
-    })
-    .await?;
-    let scope = OpScope { files, ..Default::default() };
-    logged_op_scoped(&state, label, OpKind::Shelf, scope, move |s| match &paths {
-        Some(p) => s.shelf_restore_files(id, p),
-        None => s.shelf_restore(id),
-    })
+    logged_op_scoped_by(
+        &state,
+        OpKind::Shelf,
+        move |s| {
+            // Added files the entry brings back (including once-untracked ones): recorded so undo removes them again
+            let entry = s.shelf_list().ok().and_then(|l| l.into_iter().find(|e| e.id == id));
+            let n = entry.as_ref().map(|e| e.name.clone()).unwrap_or_default();
+            let label = match some {
+                // Restore only some files (spec §4.9)
+                Some(k) => format!("从搁置“{}”取回 {k} 个文件", short(&n)),
+                None => format!("取回搁置“{}”", short(&n)),
+            };
+            let added = entry
+                .map(|e| e.files.into_iter().filter(|f| f.status == strand_core::model::FileStatus::A).map(|f| f.path).filter(|f| p2.as_ref().is_none_or(|p| p.contains(f))).collect())
+                .unwrap_or_default();
+            Ok((label, OpScope { files: added, ..Default::default() }))
+        },
+        move |s| match &paths {
+            Some(p) => s.shelf_restore_files(id, p),
+            None => s.shelf_restore(id),
+        },
+    )
     .await
 }
 
@@ -1803,19 +2005,29 @@ fn setup_askpass(app: AppHandle) {
     strand_core::askpass::set_asker(Arc::new(move |req, cancel| {
         let id = format!("auth-{}", seq.fetch_add(1, Ordering::SeqCst) + 1);
         let (tx, rx) = std::sync::mpsc::channel();
-        AUTH_WAIT.lock().unwrap().get_or_insert_with(HashMap::new).insert(id.clone(), tx);
-        let _ = app.emit("auth_required", AuthEvent { request_id: id.clone(), prompt: req.prompt.clone(), secret: req.secret });
+        AUTH_WAIT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(id.clone(), tx);
+        if app.emit("auth_required", AuthEvent { request_id: id.clone(), prompt: req.prompt.clone(), secret: req.secret }).is_err() {
+            if let Some(m) = AUTH_WAIT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                m.remove(&id);
+            }
+            return None;
+        }
+        let deadline = Instant::now() + Duration::from_secs(300);
         let answer = loop {
+            if cancel.is_cancelled() || Instant::now() >= deadline {
+                let _ = app.emit("auth_closed", id.clone());
+                break None;
+            }
             match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(a) => break a,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !cancel.is_cancelled() => continue,
-                _ => {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => {
                     let _ = app.emit("auth_closed", id.clone());
                     break None;
                 }
             }
         };
-        if let Some(m) = AUTH_WAIT.lock().unwrap().as_mut() {
+        if let Some(m) = AUTH_WAIT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             m.remove(&id);
         }
         answer
@@ -1825,7 +2037,7 @@ fn setup_askpass(app: AppHandle) {
 /// Answer `auth_required`; an empty `secret` means cancel. Answers aren't logged and only go to the git process that asked.
 #[tauri::command]
 fn auth_reply(request_id: String, secret: Option<String>) {
-    let tx = AUTH_WAIT.lock().unwrap().as_mut().and_then(|m| m.remove(&request_id));
+    let tx = AUTH_WAIT.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(&request_id));
     if let Some(tx) = tx {
         let _ = tx.send(secret);
     }
@@ -1876,7 +2088,9 @@ struct UpdateProgress {
 fn updater(app: &AppHandle) -> CmdResult<tauri_plugin_updater::Updater> {
     use tauri_plugin_updater::UpdaterExt;
     let err = |e: tauri_plugin_updater::Error| CoreError::new(ErrorCode::Network, "检查更新失败").with_detail(serde_json::json!({ "source": e.to_string() }));
+    #[allow(unused_mut)]
     let mut b = app.updater_builder().timeout(Duration::from_secs(30));
+    #[cfg(debug_assertions)]
     if let Some(u) = std::env::var("STRAND_UPDATE_ENDPOINT").ok().and_then(|u| u.parse().ok()) {
         b = b.endpoints(vec![u]).map_err(err)?;
     }
@@ -1912,7 +2126,7 @@ async fn update_install(app: AppHandle, state: State<'_, AppState>) -> CmdResult
     let mut downloaded: u64 = 0;
     let mut last = Instant::now() - Duration::from_secs(1);
     let a = app.clone();
-    update
+    let res = update
         .download_and_install(
             move |chunk, total| {
                 downloaded += chunk as u64;
@@ -1923,13 +2137,20 @@ async fn update_install(app: AppHandle, state: State<'_, AppState>) -> CmdResult
             },
             || {},
         )
-        .await
-        .map_err(|e| {
-            let source = e.to_string();
-            let msg = if source.to_lowercase().contains("signature") { "更新包的签名对不上，没有安装（可能被替换过）" } else { "下载或安装更新失败" };
-            CoreError::new(ErrorCode::Network, msg).with_detail(serde_json::json!({ "source": source }))
-        })?;
+        .await;
+    if let Err(e) = res {
+        // Put the pending update back so clicking Retry in the UI works without re-checking
+        if let Ok(mut g) = state.update.lock()
+            && g.is_none()
+        {
+            *g = Some(update);
+        }
+        let source = e.to_string();
+        let msg = if source.to_lowercase().contains("signature") { "更新包的签名对不上，没有安装（可能被替换过）" } else { "下载或安装更新失败" };
+        return Err(CoreError::new(ErrorCode::Network, msg).with_detail(serde_json::json!({ "source": source })));
+    }
     strand_core::console::note("已安装更新，重新启动");
+    app.state::<WindowSession>().prepare_exit(&app);
     app.restart();
 }
 
@@ -1949,6 +2170,22 @@ pub fn run(adopted: Option<u128>) {
         .on_window_event(|w, e| match e {
             tauri::WindowEvent::Focused(true) => w.app_handle().state::<WindowSession>().focused(w.app_handle()),
             tauri::WindowEvent::Destroyed => w.app_handle().state::<WindowSession>().leave(w.app_handle()),
+            tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+                // Read dropped .patch / .diff files on the Rust side so arbitrary file read IPC is never needed
+                if let Some(p) = paths.iter().find(|p| {
+                    p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("patch") || e.eq_ignore_ascii_case("diff"))
+                }).cloned() {
+                    let app = w.app_handle().clone();
+                    tauri::async_runtime::spawn_blocking(move || match read_bounded_text(&p) {
+                        Ok(payload) => {
+                            let _ = app.emit("patch_dropped", payload);
+                        }
+                        Err(err) => {
+                            let _ = app.emit("patch_drop_error", err.message);
+                        }
+                    });
+                }
+            }
             _ => {}
         })
         .setup(move |app| {
@@ -1981,7 +2218,7 @@ pub fn run(adopted: Option<u128>) {
             commit_tree,
             project_files,
             file_text,
-            file_read_text,
+            patch_open_dialog,
             patch_preview,
             reflog_refs,
             bisect_status,
@@ -2006,7 +2243,7 @@ pub fn run(adopted: Option<u128>) {
             file_diff_versions,
             commit_change_matches,
             project_search,
-            file_save,
+            patch_save_dialog,
             changes_discard,
             line_rollbacks,
             rollback_line,

@@ -13,7 +13,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,9 @@ struct Entry {
     seen: u64,
     /// Unix seconds: last time the window had focus
     focused: u64,
+    /// Explicitly closed during quit/restart so an immediate relaunch (< STALE_SECS) still restores it
+    #[serde(default)]
+    closed: bool,
 }
 
 #[derive(Default)]
@@ -46,6 +49,14 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+fn own_name() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        format!("{}-{:x}.json", std::process::id(), nanos)
+    })
+}
+
 fn dir(app: &AppHandle) -> Option<PathBuf> {
     // Debug builds (development and self-tests) keep their own records, so they never reopen windows in the
     // installed app, which shares the same app data folder
@@ -55,12 +66,12 @@ fn dir(app: &AppHandle) -> Option<PathBuf> {
 }
 
 fn own_file(app: &AppHandle) -> Option<PathBuf> {
-    Some(dir(app)?.join(format!("{}.json", std::process::id())))
+    Some(dir(app)?.join(own_name()))
 }
 
 fn write(app: &AppHandle, e: &Entry) {
     if let Some(f) = own_file(app) {
-        // Write then rename, so a reader never sees half a file
+        // Write then rename, so a reader never sees half a file (serialized by caller holding `self.entry`)
         let tmp = f.with_extension("tmp");
         if std::fs::write(&tmp, serde_json::to_vec(e).unwrap_or_default()).is_ok() {
             let _ = std::fs::rename(&tmp, &f);
@@ -71,7 +82,7 @@ fn write(app: &AppHandle, e: &Entry) {
 /// All window files except this process's own: (file, entry)
 fn others(app: &AppHandle) -> Vec<(PathBuf, Entry)> {
     let Some(d) = dir(app) else { return Vec::new() };
-    let own = format!("{}.json", std::process::id());
+    let own = own_name();
     std::fs::read_dir(d)
         .into_iter()
         .flatten()
@@ -85,7 +96,18 @@ fn others(app: &AppHandle) -> Vec<(PathBuf, Entry)> {
 }
 
 fn live(e: &Entry) -> bool {
-    now().saturating_sub(e.seen) < STALE_SECS
+    if e.closed {
+        return false;
+    }
+    let t = now();
+    // Guard against backward clock jumps keeping dead entries alive indefinitely
+    e.seen <= t.saturating_add(5) && t.saturating_sub(e.seen) < STALE_SECS
+}
+
+fn norm_key(path: &str) -> String {
+    let p = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    let s = p.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) { s.to_lowercase() } else { s }
 }
 
 impl WindowSession {
@@ -95,10 +117,10 @@ impl WindowSession {
         std::thread::spawn(move || loop {
             std::thread::sleep(BEAT);
             let s = app.state::<WindowSession>();
+            let mut g = s.entry.lock().unwrap_or_else(|e| e.into_inner());
             if s.stopped.load(Ordering::SeqCst) {
                 break;
             }
-            let mut g = s.entry.lock().unwrap();
             if let Some(e) = g.as_mut() {
                 e.seen = now();
                 write(&app, e);
@@ -108,13 +130,19 @@ impl WindowSession {
 
     /// The window opened a repository (or switched to another one)
     pub fn register(&self, app: &AppHandle, path: String) {
-        let e = Entry { path, seen: now(), focused: now() };
-        write(app, &e);
-        *self.entry.lock().unwrap() = Some(e);
+        let mut g = self.entry.lock().unwrap_or_else(|e| e.into_inner());
+        let e = Entry { path, seen: now(), focused: now(), closed: false };
+        if !self.stopped.load(Ordering::SeqCst) {
+            write(app, &e);
+        }
+        *g = Some(e);
     }
 
     pub fn focused(&self, app: &AppHandle) {
-        let mut g = self.entry.lock().unwrap();
+        let mut g = self.entry.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
         if let Some(e) = g.as_mut() {
             e.focused = now();
             e.seen = now();
@@ -122,11 +150,28 @@ impl WindowSession {
         }
     }
 
+    /// Mark this window as cleanly closing for a quit or auto-update restart so the next launch restores it immediately
+    pub fn prepare_exit(&self, app: &AppHandle) {
+        self.quitting.store(true, Ordering::SeqCst);
+        let mut g = self.entry.lock().unwrap_or_else(|e| e.into_inner());
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Some(e) = g.as_mut() {
+            e.closed = true;
+            write(app, e);
+        }
+    }
+
     /// The window is going away. Kept for the next launch when quitting or when it's the last Strand window.
     pub fn leave(&self, app: &AppHandle) {
+        let mut g = self.entry.lock().unwrap_or_else(|e| e.into_inner());
         self.stopped.store(true, Ordering::SeqCst);
         let keep = self.quitting.load(Ordering::SeqCst) || !others(app).iter().any(|(_, e)| live(e));
-        if !keep && let Some(f) = own_file(app) {
+        if keep {
+            if let Some(e) = g.as_mut() {
+                e.closed = true;
+                write(app, e);
+            }
+        } else if let Some(f) = own_file(app) {
             let _ = std::fs::remove_file(f);
         }
     }
@@ -139,12 +184,18 @@ impl WindowSession {
             return None;
         }
         let all = others(app);
-        let open_now: Vec<String> = all.iter().filter(|(_, e)| live(e)).map(|(_, e)| e.path.clone()).collect();
+        let open_now: Vec<String> = all.iter().filter(|(_, e)| live(e)).map(|(_, e)| norm_key(&e.path)).collect();
         let mut left: Vec<Entry> = Vec::new();
+        let mut left_keys: Vec<String> = Vec::new();
         for (f, e) in all.into_iter().filter(|(_, e)| !live(e)) {
-            let _ = std::fs::remove_file(f);
+            // Only the startup instance that wins removing the file claims its repository
+            if std::fs::remove_file(&f).is_err() {
+                continue;
+            }
+            let key = norm_key(&e.path);
             // Once per repository, skipping ones already open in a running window and folders that are gone
-            if !open_now.contains(&e.path) && !left.iter().any(|l| l.path == e.path) && std::path::Path::new(&e.path).is_dir() {
+            if !open_now.contains(&key) && !left_keys.contains(&key) && std::path::Path::new(&e.path).is_dir() {
+                left_keys.push(key);
                 left.push(e);
             }
         }
@@ -154,7 +205,8 @@ impl WindowSession {
         left.sort_by_key(|e| std::cmp::Reverse(e.focused));
         if let Ok(exe) = std::env::current_exe() {
             for e in &left[1..] {
-                let _ = std::process::Command::new(&exe).arg(&e.path).spawn();
+                let target = std::fs::canonicalize(&e.path).unwrap_or_else(|_| PathBuf::from(&e.path));
+                let _ = std::process::Command::new(&exe).arg("--repo").arg(&target).spawn();
             }
         }
         Some(left[0].path.clone())
