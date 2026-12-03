@@ -76,11 +76,14 @@ pub fn dirs(dir: &Path) -> Result<Vec<DirEntry>> {
 fn normalize(dirs: &[String]) -> Result<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
     for d in dirs {
+        if d.contains(['\\', '\r', '\n', '\0']) {
+            return Err(CoreError::new(ErrorCode::InvalidName, format!("文件夹 {d} 不对")));
+        }
         let d = d.trim().trim_matches('/').to_string();
         if d.is_empty() {
             continue;
         }
-        if d.split('/').any(|p| p == ".." || p == "." || p.is_empty()) || d.starts_with(".git/") || d == ".git" {
+        if d.split('/').any(|p| p == ".." || p == "." || p.is_empty() || p.eq_ignore_ascii_case(".git")) {
             return Err(CoreError::new(ErrorCode::InvalidName, format!("文件夹 {d} 不对")));
         }
         out.push(d);
@@ -99,10 +102,10 @@ pub fn changes_outside(dir: &Path, dirs: &[String]) -> Result<Vec<String>> {
     let mut list = Vec::new();
     let mut it = out.split('\0').filter(|e| !e.is_empty());
     while let Some(e) = it.next() {
-        if e.len() < 4 {
+        let (Some(code), Some(path)) = (e.get(..2), e.get(3..)) else { continue };
+        if path.is_empty() {
             continue;
         }
-        let (code, path) = (&e[..2], &e[3..]);
         if code.starts_with('R') || code.starts_with('C') {
             it.next();
         }

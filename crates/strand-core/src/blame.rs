@@ -60,9 +60,9 @@ impl Session {
         if total == 0 || offset >= total {
             return Ok(BlamePage { total, offset, lines: Vec::new(), commits: Vec::new() });
         }
-        let end = (offset + limit.max(1)).min(total);
+        let end = offset.saturating_add(limit.max(1)).min(total);
         let range = format!("{},{}", offset + 1, end);
-        let mut args = vec!["blame", "--porcelain", "-L", range.as_str()];
+        let mut args = vec!["-c", "core.quotepath=false", "blame", "--porcelain", "-L", range.as_str()];
         if let Some(r) = rev {
             args.push(r);
         }
@@ -114,8 +114,41 @@ impl Session {
 
     /// Number of lines of the file at a revision (or in the worktree)
     fn file_line_count(&self, path: &str, rev: Option<&str>) -> Result<u32> {
-        let bytes = match rev {
-            None => std::fs::read(self.path().join(path)).map_err(|_| CoreError::new(ErrorCode::NotFound, format!("找不到文件 {path}")))?,
+        match rev {
+            None => {
+                use std::io::Read;
+                let full = crate::file_history::inside_worktree_existing(self.path(), path)?
+                    .ok_or_else(|| CoreError::new(ErrorCode::NotFound, format!("找不到文件 {path}")))?;
+                let meta = std::fs::metadata(&full).map_err(|_| CoreError::new(ErrorCode::NotFound, format!("找不到文件 {path}")))?;
+                if !meta.is_file() {
+                    return Err(CoreError::new(ErrorCode::NotFound, format!("找不到文件 {path}")));
+                }
+                if meta.len() as usize > crate::file_history::MAX_PREVIEW_BYTES {
+                    return Err(CoreError::new(ErrorCode::InvalidRange, format!("{path} 文件太大，不能逐行追溯")));
+                }
+                let mut f = std::fs::File::open(&full).map_err(|_| CoreError::new(ErrorCode::NotFound, format!("找不到文件 {path}")))?;
+                let mut buf = [0u8; 8192];
+                let mut lines: usize = 0;
+                let mut any = false;
+                let mut last = 0u8;
+                loop {
+                    let n = f.read(&mut buf).map_err(|e| CoreError::git("读取文件失败", e))?;
+                    if n == 0 {
+                        break;
+                    }
+                    let chunk = &buf[..n];
+                    if chunk.contains(&0) {
+                        return Err(CoreError::new(ErrorCode::InvalidRange, format!("{path} 是二进制文件，不能逐行追溯")));
+                    }
+                    any = true;
+                    last = chunk[n - 1];
+                    lines += chunk.iter().filter(|&&b| b == b'\n').count();
+                }
+                if any && last != b'\n' {
+                    lines += 1;
+                }
+                Ok(lines.min(u32::MAX as usize) as u32)
+            }
             Some(r) => {
                 let repo = self.git2()?;
                 let gone = || CoreError::new(ErrorCode::NotFound, format!("{r} 里没有文件 {path}"));
@@ -125,14 +158,14 @@ impl Session {
                 if blob.is_binary() {
                     return Err(CoreError::new(ErrorCode::InvalidRange, format!("{path} 是二进制文件，不能逐行追溯")));
                 }
-                blob.content().to_vec()
+                let bytes = blob.content();
+                if bytes.contains(&0) {
+                    return Err(CoreError::new(ErrorCode::InvalidRange, format!("{path} 是二进制文件，不能逐行追溯")));
+                }
+                let n = bytes.iter().filter(|&&b| b == b'\n').count() + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"));
+                Ok(n.min(u32::MAX as usize) as u32)
             }
-        };
-        if bytes.contains(&0) {
-            return Err(CoreError::new(ErrorCode::InvalidRange, format!("{path} 是二进制文件，不能逐行追溯")));
         }
-        let n = bytes.iter().filter(|&&b| b == b'\n').count() + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"));
-        Ok(n as u32)
     }
 }
 

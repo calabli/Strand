@@ -252,7 +252,14 @@ impl Session {
         self.refs = refs;
         self.loaded_head = head_of(&repo);
         self.compute_reach();
+        self.invalidate_status_cache();
         Ok(())
+    }
+
+    pub(crate) fn invalidate_status_cache(&self) {
+        if let Ok(mut c) = self.status_cache.lock() {
+            *c = None;
+        }
     }
 
     pub fn state(&self) -> Result<RepoState> {
@@ -287,7 +294,7 @@ impl Session {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| self.path.display().to_string());
         let lfs = crate::lfs::uses_lfs(&self.path);
-        let submodules = self.path.join(".gitmodules").is_file();
+        let submodules = std::fs::symlink_metadata(self.path.join(".gitmodules")).is_ok_and(|m| m.is_file());
         Ok(RepoState { path: self.path.display().to_string(), name, head, state, bisecting, lfs, submodules })
     }
 
@@ -452,8 +459,13 @@ mod changed_paths_tests {
         assert!(!has_changed_paths(&objects), "没带 --changed-paths");
         git(p, &["commit-graph", "write", "--reachable", "--changed-paths"]);
         assert!(has_changed_paths(&objects));
-        // Split
-        std::fs::remove_file(objects.join("info/commit-graph")).unwrap();
+        // Split (git marks commit-graph read-only on Windows, so clear readonly before removing)
+        let cg = objects.join("info/commit-graph");
+        let mut perms = std::fs::metadata(&cg).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        let _ = std::fs::set_permissions(&cg, perms);
+        std::fs::remove_file(&cg).unwrap();
         git(p, &["commit-graph", "write", "--reachable", "--split", "--changed-paths"]);
         assert!(has_changed_paths(&objects));
     }

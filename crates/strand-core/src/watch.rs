@@ -56,6 +56,9 @@ pub fn watch(root: &Path, on_change: impl Fn(Vec<ChangeScope>) + Send + 'static)
         let repo = git2::Repository::open(&r2).ok();
         let mut scopes = BTreeSet::new();
         for e in events {
+            if scopes.contains(&ChangeScope::Status) && !e.path.starts_with(&dirs.own) && !e.path.starts_with(&dirs.common) && !e.path.starts_with(r2.join(".git")) {
+                continue;
+            }
             if let Some(s) = classify(&r2, &dirs, &e.path, repo.as_ref()) {
                 scopes.insert(s);
             }
@@ -71,9 +74,13 @@ pub fn watch(root: &Path, on_change: impl Fn(Vec<ChangeScope>) + Send + 'static)
         w.watch(&own, RecursiveMode::Recursive).map_err(failed)?;
     }
     if common_outside {
-        // Only refs from here: packed-refs at the top and the refs folder, not objects/ or other worktrees' files
+        // Only refs and stash logs from here: packed-refs at the top, refs/, and logs/refs/stash, not objects/ or other worktrees' files
         w.watch(&common, RecursiveMode::NonRecursive).map_err(failed)?;
         w.watch(&common.join("refs"), RecursiveMode::Recursive).map_err(failed)?;
+        let logs = common.join("logs");
+        if logs.is_dir() {
+            let _ = w.watch(&logs, RecursiveMode::Recursive);
+        }
     }
     Ok(Watcher { _inner: deb })
 }
@@ -84,10 +91,19 @@ pub(crate) fn classify(root: &Path, dirs: &GitDirs, path: &Path, repo: Option<&g
     let slash = |rel: &Path| rel.to_string_lossy().replace('\\', "/");
     // A linked worktree's own dir lies inside the shared one, so it's checked first
     if let Ok(rel) = path.strip_prefix(&dirs.own) {
-        return git_scope(&slash(rel), true, dirs.own == dirs.common);
+        let s = slash(rel);
+        // Directory mtime bumps under refs/ (e.g. creating/removing *.lock on Windows) are not ref updates
+        if s.starts_with("refs/") && path.is_dir() {
+            return None;
+        }
+        return git_scope(&s, true, dirs.own == dirs.common);
     }
     if let Ok(rel) = path.strip_prefix(&dirs.common) {
-        return git_scope(&slash(rel), false, true);
+        let s = slash(rel);
+        if s.starts_with("refs/") && path.is_dir() {
+            return None;
+        }
+        return git_scope(&s, false, true);
     }
     let rel = path.strip_prefix(root).ok()?;
     // A linked worktree's `.git` is a file pointing at its git dir
@@ -111,13 +127,14 @@ fn git_scope(rel: &str, own: bool, shared: bool) -> Option<ChangeScope> {
     match rel {
         "index" if own => Some(ChangeScope::Status),
         // ORIG_HEAD isn't in the log (git reset and git stash both change it); no refresh needed
-        "HEAD" | "MERGE_HEAD" | "CHERRY_PICK_HEAD" | "REVERT_HEAD" if own => Some(ChangeScope::Refs),
+        "HEAD" | "MERGE_HEAD" | "CHERRY_PICK_HEAD" | "REVERT_HEAD" | "BISECT_START" if own => Some(ChangeScope::Refs),
         r if own && (r.starts_with("rebase-merge") || r.starts_with("rebase-apply")) => Some(ChangeScope::Refs),
         r if own && r.starts_with("strand/shelf/") => Some(ChangeScope::Shelf),
         "packed-refs" if shared => Some(ChangeScope::Refs),
         // Stashes aren't in the log; only refresh the stash list
         "refs/stash" | "logs/refs/stash" if shared => Some(ChangeScope::Stash),
         // Op log snapshot refs; they don't affect the log
+        "refs/heads" | "refs/tags" | "refs/remotes" | "refs/strand" => None,
         r if r.starts_with("refs/strand/") => None,
         // Branches and tags are shared; per-worktree refs (refs/bisect) are in a linked worktree's own dir
         r if r.starts_with("refs/") => Some(ChangeScope::Refs),

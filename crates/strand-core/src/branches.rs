@@ -391,14 +391,32 @@ impl Session {
     pub(crate) fn squash_commit(&self) -> Result<bool> {
         let message = self.squash_pending().ok_or_else(|| CoreError::new(ErrorCode::InvalidRange, "现在没有进行中的压缩合并"))?;
         let git_dir = self.git2()?.path().to_path_buf();
-        for f in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"] {
-            let _ = std::fs::remove_file(git_dir.join(f));
-        }
-        let _ = std::fs::remove_file(self.squash_file()?);
+        let squash_file = self.squash_file()?;
+        // Back up merge state files before removing them so a failed commit (e.g. hook/signing error) can restore the merge state cleanly
+        let state_paths: Vec<std::path::PathBuf> = ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"]
+            .iter()
+            .map(|f| git_dir.join(f))
+            .chain(std::iter::once(squash_file))
+            .collect();
+        let backups: Vec<(std::path::PathBuf, Vec<u8>)> = state_paths
+            .iter()
+            .filter_map(|p| std::fs::read(p).ok().map(|b| (p.clone(), b)))
+            .collect();
         if git_cli::run(self.path(), &["diff", "--cached", "--quiet"], None).is_ok() {
+            for p in &state_paths {
+                let _ = std::fs::remove_file(p);
+            }
             return Ok(false);
         }
-        git_cli::run(self.path(), &["commit", "-q", "-F", "-"], Some(&message))?;
+        for p in &state_paths {
+            let _ = std::fs::remove_file(p);
+        }
+        if let Err(e) = git_cli::run(self.path(), &["commit", "-q", "-F", "-"], Some(&message)) {
+            for (p, b) in &backups {
+                let _ = std::fs::write(p, b);
+            }
+            return Err(e);
+        }
         Ok(true)
     }
 
@@ -522,8 +540,8 @@ impl Session {
     /// Create a tag. A non-empty `message` makes an annotated tag (git tag -a); `sign` true signs it (git tag -s, using the tag name as the message when none was given).
     pub fn tag_create(&self, name: &str, at: &str, message: Option<&str>, sign: bool) -> Result<()> {
         let n = name.trim();
-        if n.is_empty() || n.contains(char::is_whitespace) {
-            return Err(CoreError::new(ErrorCode::InvalidName, "标签名不能为空，也不能有空格"));
+        if n.is_empty() || n.starts_with('-') || n.contains(char::is_whitespace) {
+            return Err(CoreError::new(ErrorCode::InvalidName, "标签名不能为空，也不能有空格或以 - 开头"));
         }
         if git_cli::run(self.path(), &["check-ref-format", &format!("refs/tags/{n}")], None).is_err() {
             return Err(CoreError::new(ErrorCode::InvalidName, "标签名不符合 Git 的命名规则"));
@@ -533,14 +551,17 @@ impl Session {
         }
         let msg = message.map(str::trim).filter(|m| !m.is_empty());
         match (msg, sign) {
-            (None, false) => self.git(&["tag", "--no-sign", n, at]),
-            (Some(m), false) => self.git(&["tag", "-a", "--no-sign", n, "-m", m, at]),
-            (m, true) => self.git(&["tag", "-s", n, "-m", m.unwrap_or(n), at]).map_err(sign_error),
+            (None, false) => self.git(&["tag", "--no-sign", "--", n, at]),
+            (Some(m), false) => self.git(&["tag", "-a", "--no-sign", "-m", m, "--", n, at]),
+            (m, true) => self.git(&["tag", "-s", "-m", m.unwrap_or(n), "--", n, at]).map_err(sign_error),
         }
     }
 
     pub fn tag_delete(&self, name: &str) -> Result<()> {
-        self.git(&["tag", "--delete", name])
+        if name.starts_with('-') {
+            return Err(CoreError::new(ErrorCode::InvalidName, "标签名不对"));
+        }
+        self.git(&["tag", "--delete", "--", name])
     }
 
     // ---------- Internal ----------
@@ -584,8 +605,8 @@ impl Session {
     }
 
     fn conflicted_files(&self) -> Result<Vec<String>> {
-        let out = git_cli::run(self.path(), &["diff", "--name-only", "--diff-filter=U"], None)?;
-        Ok(out.lines().map(str::to_string).collect())
+        let out = git_cli::run(self.path(), &["-c", "core.quotepath=false", "diff", "--name-only", "-z", "--diff-filter=U"], None)?;
+        Ok(out.split('\0').filter(|l| !l.is_empty()).map(str::to_string).collect())
     }
 }
 

@@ -182,11 +182,12 @@ pub struct Cache {
 }
 
 impl Cache {
-    /// Refs changed but commits didn't: recompute filter results, keep author info and path queries
+    /// Refs changed but commits didn't: recompute filter results (including branch-scoped change searches), keep author info and path queries
     pub(crate) fn forget_results(&mut self) {
         self.run = None;
         // Refs changed, so which commits have refs (and aren't folded) changed too
         self.collapsed = None;
+        self.changes = None;
     }
 }
 
@@ -225,12 +226,30 @@ struct PathJob {
     done: Arc<AtomicBool>,
     failed: Arc<Mutex<Option<CoreError>>>,
     stop: Arc<AtomicBool>,
+    child_pid: Arc<Mutex<Option<u32>>>,
 }
 
 impl Drop for PathJob {
     fn drop(&mut self) {
-        // Conditions changed: no longer needed, let the background thread end git
+        // Conditions changed: stop and terminate git immediately even if it hasn't produced a line yet
         self.stop.store(true, Ordering::SeqCst);
+        if let Some(pid) = *self.child_pid.lock().unwrap_or_else(|e| e.into_inner()) {
+            kill_pid(pid);
+        }
+    }
+}
+
+fn kill_pid(pid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+    }
+    #[cfg(windows)]
+    {
+        let mut c = Command::new("taskkill");
+        c.args(["/T", "/F", "/PID", &pid.to_string()]);
+        git_cli::hide_console(&mut c);
+        let _ = c.status();
     }
 }
 
@@ -244,21 +263,28 @@ impl PathJob {
     }
 
     fn run(dir: &Path, key: String, args: &[String], fail_msg: &'static str) -> PathJob {
-        let job = PathJob { key, hits: Arc::default(), done: Arc::default(), failed: Arc::default(), stop: Arc::default() };
+        let job = PathJob { key, hits: Arc::default(), done: Arc::default(), failed: Arc::default(), stop: Arc::default(), child_pid: Arc::default() };
         let mut cmd = Command::new("git");
-        cmd.args(args).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.args(args)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("LC_MESSAGES", "C")
+            .env("LANGUAGE", "C");
         // When writing to a pipe git buffers a full block (about 8 KB) first: with few hits they would all arrive at the end. Make it write each one right away
         cmd.env("GIT_FLUSH", "1");
         // Partial clone: don't download missing file contents for a query (extremely slow); rather fail when needed
         cmd.env("GIT_NO_LAZY_FETCH", "1");
         git_cli::hide_console(&mut cmd);
-        let (hits, done, failed, stop) = (job.hits.clone(), job.done.clone(), job.failed.clone(), job.stop.clone());
+        let (hits, done, failed, stop, child_pid) = (job.hits.clone(), job.done.clone(), job.failed.clone(), job.stop.clone(), job.child_pid.clone());
         std::thread::spawn(move || {
+            use std::io::Read;
             let fail = |msg: String| {
                 // git reports something like "Invalid regex" for a bad -G regex
                 let bad_re = msg.contains("regex") || msg.contains("regcomp");
                 let e = if bad_re { CoreError::new(ErrorCode::InvalidRegex, "正则表达式写得不对") } else { CoreError::new(ErrorCode::GitFailed, fail_msg) };
-                *failed.lock().unwrap() = Some(e.with_detail(serde_json::json!({ "stderr": msg })));
+                *failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.with_detail(serde_json::json!({ "stderr": msg })));
             };
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
@@ -268,7 +294,24 @@ impl PathJob {
                     return;
                 }
             };
+            let pid = child.id();
+            *child_pid.lock().unwrap_or_else(|e| e.into_inner()) = Some(pid);
+            if stop.load(Ordering::SeqCst) {
+                let _ = child.kill();
+                let _ = child.wait();
+                *child_pid.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                done.store(true, Ordering::SeqCst);
+                return;
+            }
             let out = child.stdout.take().expect("已设置为 piped");
+            let mut err_pipe = child.stderr.take().expect("已设置为 piped");
+            // Drain stderr concurrently so verbose git warnings never fill the OS pipe buffer and deadlock
+            let err_thread = std::thread::spawn(move || {
+                let mut b = Vec::new();
+                let _ = err_pipe.by_ref().take(64 << 10).read_to_end(&mut b);
+                let _ = std::io::copy(&mut err_pipe, &mut std::io::sink());
+                String::from_utf8_lossy(&b).trim().to_string()
+            });
             // Batch a little before adding to results to reduce lock contention; but paths with few hits can't wait for a full batch: at most 256 or 100 ms
             let mut batch = Vec::with_capacity(256);
             let mut last = Instant::now();
@@ -282,14 +325,17 @@ impl PathJob {
                     batch.push(id);
                 }
                 if batch.len() >= 256 || (!batch.is_empty() && last.elapsed() >= Duration::from_millis(100)) {
-                    hits.lock().unwrap().extend(batch.drain(..));
+                    hits.lock().unwrap_or_else(|e| e.into_inner()).extend(batch.drain(..));
                     last = Instant::now();
                 }
             }
-            hits.lock().unwrap().extend(batch);
-            match child.wait_with_output() {
-                Ok(o) if !o.status.success() && !stop.load(Ordering::SeqCst) => fail(String::from_utf8_lossy(&o.stderr).trim().to_string()),
-                Err(e) => fail(e.to_string()),
+            hits.lock().unwrap_or_else(|e| e.into_inner()).extend(batch);
+            let status = child.wait();
+            *child_pid.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let err_text = err_thread.join().unwrap_or_default();
+            match status {
+                Ok(s) if !s.success() && !stop.load(Ordering::SeqCst) => fail(err_text),
+                Err(e) if !stop.load(Ordering::SeqCst) => fail(e.to_string()),
                 _ => {}
             }
             done.store(true, Ordering::SeqCst);
@@ -318,9 +364,7 @@ fn changes_args(dir: &Path, f: &LogFilter, text: &str) -> Vec<String> {
     if let Some(t) = f.since {
         a.push(format!("--since=@{t}"));
     }
-    if let Some(t) = f.until {
-        a.push(format!("--until=@{t}"));
-    }
+    // Don't pass `--until` to `git log`: git evaluates `--until` on committer time whereas LogFilter.until is author time
     a.push("--".into());
     if let Some(p) = f.path() {
         a.push(path_spec(p, f.case_sensitive));
@@ -464,7 +508,9 @@ impl Session {
                     folded[i] += 1;
                     p = self.parents[p][0] as usize;
                 }
-                ps.push(pos[p]);
+                if !ps.contains(&pos[p]) {
+                    ps.push(pos[p]);
+                }
             }
             parents.push(ps);
         }
@@ -516,15 +562,15 @@ impl Session {
                 *cache = Some(job);
             }
             let job = cache.as_ref().expect("刚放进去");
-            let failed = job.failed.lock().unwrap().take();
+            // Read `done` BEFORE `failed` and `hits` (the worker writes `failed` and `hits` before setting `done = true`)
+            let done = job.done.load(Ordering::SeqCst);
+            let failed = job.failed.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(e) = failed {
                 *cache = None;
                 self.filter_cache.run = None;
                 return Err(e);
             }
-            // Read done before the count: when done is seen, the count is final
-            let done = job.done.load(Ordering::SeqCst);
-            seen += job.hits.lock().unwrap().len();
+            seen += job.hits.lock().unwrap_or_else(|e| e.into_inner()).len();
             all_done &= done;
         }
         let (path_seen, path_done) = (seen, all_done);

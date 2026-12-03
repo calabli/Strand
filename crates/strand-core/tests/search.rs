@@ -143,6 +143,10 @@ fn project_search_worktree_and_versions() {
     assert_eq!(project_search(p, "没有这个词", false, true, None).unwrap().total, 0);
     // Bad regex
     assert_eq!(project_search(p, "(x", true, true, None).unwrap_err().code, ErrorCode::InvalidRegex);
+    // Reject flag-like revisions (prevent git grep option injection)
+    for bad_rev in ["", "--open-files-in-pager=echo", "-n", "--help"] {
+        assert_eq!(project_search(p, "fetchUser", false, true, Some(bad_rev)).unwrap_err().code, ErrorCode::InvalidRange, "{bad_rev}");
+    }
 }
 
 /// Search and path filtering only scan the log's refs: Strand's undo snapshots in refs/strand/ops/* aren't scanned

@@ -57,16 +57,23 @@ pub fn parse_count_objects(out: &str) -> RepoSize {
     };
     let loose_count = get("count");
     let packs = get("packs");
+    let size_kib = get("size");
+    let prune_packable = get("prune-packable");
+    let prune_bytes = if loose_count > 0 {
+        ((prune_packable as u128).saturating_mul(size_kib as u128).saturating_mul(1024) / (loose_count as u128)).min(u64::MAX as u128) as u64
+    } else {
+        0
+    };
     RepoSize {
         loose_count,
-        loose_bytes: get("size") * 1024,
+        loose_bytes: size_kib.saturating_mul(1024),
         packed_count: get("in-pack"),
-        pack_bytes: get("size-pack") * 1024,
+        pack_bytes: get("size-pack").saturating_mul(1024),
         packs,
         // prune-packable is a count; at the loose objects' average size
-        cleanable_bytes: get("size-garbage") * 1024 + (get("prune-packable") * get("size") * 1024).checked_div(loose_count).unwrap_or(0),
+        cleanable_bytes: get("size-garbage").saturating_mul(1024).saturating_add(prune_bytes),
         // The same thresholds `git gc --auto` uses (gc.auto 6700 loose objects, gc.autoPackLimit 50 packs), a bit lower
-        suggest_gc: loose_count > 2000 || packs > 20 || get("prune-packable") > 500,
+        suggest_gc: loose_count > 2000 || packs > 20 || prune_packable > 500,
         ..Default::default()
     }
 }
@@ -89,7 +96,8 @@ pub fn gc(dir: &Path, aggressive: bool, cancel: &Cancel, progress: &dyn Fn(Progr
     if aggressive {
         args.push("--aggressive");
     }
-    crate::remote::run_net(dir, &args, cancel, progress)?;
+    // `git gc` is local and silent when stderr isn't a TTY; don't apply the 60s network idle timeout
+    crate::remote::run_local_cancellable(dir, &args, cancel, progress)?;
     Ok(())
 }
 

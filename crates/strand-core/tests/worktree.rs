@@ -205,7 +205,9 @@ fn watcher_follows_linked_worktree() {
     let d = repo();
     let main = d.path().canonicalize().unwrap();
     let parent = tempfile::tempdir().unwrap();
-    let wt = parent.path().canonicalize().unwrap().join("wt");
+    let base = parent.path().canonicalize().unwrap();
+    let base = base.to_str().and_then(|s| s.strip_prefix(r"\\?\")).map(std::path::PathBuf::from).unwrap_or(base);
+    let wt = base.join("wt");
     git(&main, &["worktree", "add", "-q", "-b", "side", wt.to_str().unwrap()]);
     let (tx, rx) = mpsc::channel();
     let _w = strand_core::watch::watch(&wt, move |s| {
@@ -273,4 +275,17 @@ fn status_handles_odd_paths() {
     assert_eq!(st.untracked, vec!["新目录/深/没跟踪 的.txt"]);
     let readme = st.changes.iter().find(|c| c.path == "README.md").unwrap();
     assert_eq!((readme.added, readme.deleted), (1, 1), "按工作区内容相对 HEAD 算");
+}
+
+#[test]
+fn untracked_delete_refuses_root_git_and_tracked_files() {
+    let d = repo();
+    let p = d.path();
+    let s = Session::open(p).unwrap();
+    for bad in ["", ".", "..", ".git", ".git/config", "README.md", "src/lib.rs", "does-not-exist.txt"] {
+        assert!(s.untracked_delete(bad).is_err(), "should reject {bad:?}");
+    }
+    assert!(p.join("README.md").exists());
+    assert!(p.join("src/lib.rs").exists());
+    assert!(p.join(".git").exists());
 }

@@ -202,6 +202,10 @@ const LOCK_FILES: &[&str] = &[
 impl Session {
     /// The current conflict session; `None` when not merging, rebasing, cherry-picking or reverting.
     pub fn merge_session(&self) -> Result<Option<MergeSession>> {
+        self.merge_session_with(true)
+    }
+
+    fn merge_session_with(&self, with_origins: bool) -> Result<Option<MergeSession>> {
         let kind = match self.state()?.state {
             RepoMode::Normal => return Ok(None),
             RepoMode::Merging => SessionKind::Merge,
@@ -263,11 +267,13 @@ impl Session {
         }
         let mut files = pair_renames(files, &lone);
         files.sort_by(|a, b| a.path.cmp(&b.path));
-        // Which commit introduced each change block (Block.origin in spec §8.10): blame on that side's commit
-        let mine_rev = (kind != SessionKind::Unstash).then(|| mine.commit.clone()).flatten();
-        let theirs_rev = matches!(kind, SessionKind::Merge | SessionKind::Rebase | SessionKind::CherryPick).then(|| theirs.commit.clone()).flatten();
-        for f in files.iter_mut().filter(|f| f.kind == FileKind::Text) {
-            self.fill_origins(f, mine_rev.as_deref(), theirs_rev.as_deref());
+        if with_origins {
+            // Which commit introduced each change block (Block.origin in spec §8.10): blame on that side's commit
+            let mine_rev = (kind != SessionKind::Unstash).then(|| mine.commit.clone()).flatten();
+            let theirs_rev = matches!(kind, SessionKind::Merge | SessionKind::Rebase | SessionKind::CherryPick).then(|| theirs.commit.clone()).flatten();
+            for f in files.iter_mut().filter(|f| f.kind == FileKind::Text) {
+                self.fill_origins(f, mine_rev.as_deref(), theirs_rev.as_deref());
+            }
         }
         // Resolved files: recorded during this operation and no longer conflicted
         let key = format!(
@@ -420,7 +426,7 @@ impl Session {
     /// Build a text file's result from the marks, write it to the worktree and mark it resolved.
     /// Returns `UNMARKED_BLOCKS` when blocks are unmarked, with the incomplete ones in `detail.ids`.
     pub fn merge_apply_file(&self, path: &str, marks: &HashMap<String, ChangeMark>) -> Result<()> {
-        let session = self.merge_session()?.ok_or_else(|| CoreError::new(ErrorCode::InvalidRange, "现在没有要解决的冲突"))?;
+        let session = self.merge_session_with(false)?.ok_or_else(|| CoreError::new(ErrorCode::InvalidRange, "现在没有要解决的冲突"))?;
         let file = session
             .unresolved()
             .find(|f| f.path == path)
@@ -467,7 +473,7 @@ impl Session {
 
     /// Take one side for the whole file (spec §8.7). When that side deleted the file, the result is a deletion.
     pub fn merge_take_file(&self, path: &str, side: Side) -> Result<()> {
-        let session = self.merge_session()?.ok_or_else(|| CoreError::new(ErrorCode::InvalidRange, "现在没有要解决的冲突"))?;
+        let session = self.merge_session_with(false)?.ok_or_else(|| CoreError::new(ErrorCode::InvalidRange, "现在没有要解决的冲突"))?;
         let file = session
             .unresolved()
             .find(|f| f.path == path)
@@ -508,7 +514,7 @@ impl Session {
     /// Finish: once every file is resolved, commit (merge, cherry-pick, revert) or continue the rebase.
     /// Returns the next session when the rebase stops at the next conflicting commit.
     pub fn merge_finish(&self) -> Result<FinishResult> {
-        let session = self.merge_session()?.ok_or_else(|| CoreError::new(ErrorCode::InvalidRange, "现在没有要解决的冲突"))?;
+        let session = self.merge_session_with(false)?.ok_or_else(|| CoreError::new(ErrorCode::InvalidRange, "现在没有要解决的冲突"))?;
         let open: Vec<&ConflictFile> = session.unresolved().collect();
         if !open.is_empty() {
             let blocks: usize = open

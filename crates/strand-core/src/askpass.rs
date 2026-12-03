@@ -40,7 +40,7 @@ static PROGRAM: RwLock<Option<PathBuf>> = RwLock::new(None);
 
 /// Set how to ask the user for input. When unset we don't take over and git behaves as usual (fails when input is needed).
 pub fn set_asker(a: Asker) {
-    *ASKER.write().unwrap() = Some(a);
+    *ASKER.write().unwrap_or_else(|e| e.into_inner()) = Some(a);
 }
 
 thread_local! {
@@ -62,7 +62,7 @@ pub fn without_prompt<T>(f: impl FnOnce() -> T) -> T {
 
 /// Set the program to run as askpass (usually the client's own executable, whose main calls `client_main` first).
 pub fn set_program(p: PathBuf) {
-    *PROGRAM.write().unwrap() = Some(p);
+    *PROGRAM.write().unwrap_or_else(|e| e.into_inner()) = Some(p);
 }
 
 /// The askpass client. When started in askpass mode (port and token in the environment) it sends the prompt back to the initiator and prints the answer,
@@ -105,14 +105,54 @@ impl Drop for Server {
     }
 }
 
+fn read_line_capped(r: &mut BufReader<TcpStream>, max_bytes: usize, deadline: Instant) -> Option<String> {
+    let mut out = Vec::new();
+    while Instant::now() < deadline && out.len() < max_bytes {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let _ = r.get_ref().set_read_timeout(Some(rem.min(Duration::from_millis(500))));
+        let avail = match r.fill_buf() {
+            Ok([]) => break,
+            Ok(b) => b,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+            Err(_) => return None,
+        };
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = (pos + 1).min(max_bytes.saturating_sub(out.len()));
+            out.extend_from_slice(&avail[..take]);
+            r.consume(pos + 1);
+            return Some(String::from_utf8_lossy(&out).into_owned());
+        }
+        let take = avail.len().min(max_bytes.saturating_sub(out.len()));
+        out.extend_from_slice(&avail[..take]);
+        let consumed = avail.len();
+        r.consume(consumed);
+        if out.len() >= max_bytes {
+            return None;
+        }
+    }
+    (!out.is_empty()).then(|| String::from_utf8_lossy(&out).into_owned())
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Set up askpass for `cmd`. Returns `None` (no takeover) when the UI hasn't set an `Asker` or a program.
 /// `last` is "the last time there was output": reset after the user answers so we don't time out right after they type.
 pub(crate) fn serve(cmd: &mut Command, cancel: &Cancel, last: Arc<Mutex<Instant>>) -> Option<Server> {
     if QUIET.with(|q| q.get()) {
         return None;
     }
-    let asker = ASKER.read().ok()?.clone()?;
-    let program = PROGRAM.read().ok()?.clone()?;
+    let asker = ASKER.read().unwrap_or_else(|e| e.into_inner()).clone()?;
+    let program = PROGRAM.read().unwrap_or_else(|e| e.into_inner()).clone()?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
     listener.set_nonblocking(true).ok()?;
     let port = listener.local_addr().ok()?.port();
@@ -131,7 +171,9 @@ pub(crate) fn serve(cmd: &mut Command, cancel: &Cancel, last: Arc<Mutex<Instant>
     let stop = Arc::new(AtomicBool::new(false));
     let waiting = Arc::new(AtomicBool::new(false));
     let refused = Arc::new(AtomicBool::new(false));
-    let (stop2, waiting2, refused2, cancel2) = (stop.clone(), waiting.clone(), refused.clone(), cancel.clone());
+    // Link `stop` into the cancel token passed to `asker` so `Server::drop` unblocks any open prompt immediately
+    let prompt_cancel = cancel.linked(stop.clone());
+    let (stop2, waiting2, refused2) = (stop.clone(), waiting.clone(), refused.clone());
     let thread = std::thread::spawn(move || {
         while !stop2.load(Ordering::SeqCst) {
             let Ok((conn, _)) = listener.accept() else {
@@ -139,21 +181,29 @@ pub(crate) fn serve(cmd: &mut Command, cancel: &Cancel, last: Arc<Mutex<Instant>
                 continue;
             };
             let _ = conn.set_nonblocking(false);
-            let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+            let deadline = Instant::now() + Duration::from_secs(5);
             let mut r = BufReader::new(match conn.try_clone() {
                 Ok(c) => c,
                 Err(_) => continue,
             });
-            let (mut t, mut prompt) = (String::new(), String::new());
-            if r.read_line(&mut t).is_err() || t.trim_end() != token || r.read_line(&mut prompt).is_err() {
+            let Some(t) = read_line_capped(&mut r, 256, deadline) else { continue };
+            if !ct_eq(t.trim_end(), &token) {
                 continue;
             }
+            let Some(prompt) = read_line_capped(&mut r, 4096, deadline) else { continue };
             let prompt = prompt.trim_end().to_string();
             let lower = prompt.to_lowercase();
-            let secret = ["password", "passphrase", "token", "pin"].iter().any(|k| lower.contains(k));
+            // Mask by default unless the prompt clearly asks for a username/login
+            let is_user = ["username", "user name", "login"].iter().any(|k| lower.contains(k))
+                && !["password", "passphrase", "token", "pin", "secret"].iter().any(|k| lower.contains(k));
+            let secret = !is_user;
             waiting2.store(true, Ordering::SeqCst);
-            let answer = if refused2.load(Ordering::SeqCst) { None } else { asker(&AuthRequest { prompt, secret }, &cancel2) };
-            *last.lock().unwrap() = Instant::now();
+            let answer = if refused2.load(Ordering::SeqCst) || stop2.load(Ordering::SeqCst) {
+                None
+            } else {
+                asker(&AuthRequest { prompt, secret }, &prompt_cancel)
+            };
+            *last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             waiting2.store(false, Ordering::SeqCst);
             let mut w = conn;
             match answer {

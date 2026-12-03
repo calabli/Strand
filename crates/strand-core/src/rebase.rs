@@ -160,19 +160,20 @@ impl Session {
             return Err(CoreError::new(ErrorCode::EmptyMessage, "提交说明不能为空"));
         }
         // First commit the selected changes as a temporary commit, then fold it into the target during the rebase
+        let full = range.commits.first().map(|c| c.id.clone()).ok_or_else(|| CoreError::new(ErrorCode::InvalidRange, "这个提交不在可以整理的范围里"))?;
         let title = range.commits.first().map(|c| c.title.clone()).unwrap_or_default();
         let tmp = self.commit_create(&format!("fixup! {title}"), selection, false, None)?;
         let mut steps: Vec<Step> = Vec::new();
         for c in &range.commits {
             steps.push(Step { id: c.id.clone(), action: StepAction::Pick, message: None });
-            if c.id == id {
+            if c.id == full {
                 steps.push(Step { id: tmp.clone(), action: StepAction::Fixup, message: None });
                 if let Some(m) = message {
                     steps.last_mut().expect("刚放进去").message = Some(m.to_string());
                 }
             }
         }
-        let base = format!("{id}^");
+        let base = format!("{full}^");
         let todo = todo_lines(&steps, &self.git2()?.path().join("strand"))?;
         match self.run_todo(&base, &todo) {
             Ok(()) => Ok(()),

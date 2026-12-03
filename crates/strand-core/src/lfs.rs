@@ -44,7 +44,11 @@ pub fn parse_pointer(data: &[u8]) -> Option<Pointer> {
 
 /// Where git-lfs keeps an object: `<common .git>/lfs/objects/ab/cd/abcd…`
 pub fn object_path(common_dir: &Path, oid: &str) -> PathBuf {
-    common_dir.join("lfs").join("objects").join(&oid[..2]).join(&oid[2..4]).join(oid)
+    if oid.len() == 64 && oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        common_dir.join("lfs").join("objects").join(&oid[..2]).join(&oid[2..4]).join(oid)
+    } else {
+        common_dir.join("lfs").join("objects").join("invalid")
+    }
 }
 
 /// What reading a file through LFS gave
@@ -55,10 +59,17 @@ pub enum Content {
     Missing(Pointer, Vec<u8>),
 }
 
-/// Swap an LFS pointer for its downloaded content
+/// Swap an LFS pointer for its downloaded content (bounded by `MAX_PREVIEW_BYTES` to avoid OOM on huge objects)
 pub fn resolve(repo: &git2::Repository, data: Vec<u8>) -> Content {
     let Some(p) = parse_pointer(&data) else { return Content::Real(data) };
-    match std::fs::read(object_path(repo.commondir(), &p.oid)) {
+    let path = object_path(repo.commondir(), &p.oid);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return Content::Missing(p, data);
+    };
+    if !meta.is_file() || meta.len() as usize > crate::file_history::MAX_PREVIEW_BYTES {
+        return Content::Missing(p, data);
+    }
+    match std::fs::read(&path) {
         Ok(real) => Content::Real(real),
         Err(_) => Content::Missing(p, data),
     }
@@ -99,9 +110,18 @@ pub fn diff_resolved(repo: &git2::Repository, d: &git2::Diff<'_>, path: &str, co
             return None;
         }
         if !f.id().is_zero() {
-            return repo.find_blob(f.id()).ok().map(|b| b.content().to_vec());
+            return repo
+                .find_blob(f.id())
+                .ok()
+                .filter(|b| b.size() <= crate::file_history::MAX_PREVIEW_BYTES)
+                .map(|b| b.content().to_vec());
         }
-        std::fs::read(repo.workdir()?.join(f.path()?)).ok()
+        let full = repo.workdir()?.join(f.path()?);
+        let meta = std::fs::symlink_metadata(&full).ok()?;
+        if !meta.is_file() || meta.len() as usize > crate::file_history::MAX_PREVIEW_BYTES {
+            return None;
+        }
+        std::fs::read(&full).ok()
     };
     // Whether a side is a pointer, reading only small contents
     let pointer = |f: &git2::DiffFile<'_>| -> bool {

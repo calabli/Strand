@@ -60,7 +60,15 @@ pub fn textconv(dir: &Path, path: &str, rev: Option<&str>) -> Result<Textconv> {
             let full = crate::file_history::inside_worktree_existing(dir, path)?
                 .filter(|p| p.is_file())
                 .ok_or_else(|| CoreError::new(ErrorCode::NotFound, format!("工作区里没有这个文件：{path}")))?;
-            run_textconv(dir, &command, &full)?
+            // Pass a worktree-relative POSIX path (`./...`) so Windows MSYS sh never sees `\\?\` verbatim paths
+            // and filenames starting with `-` cannot be interpreted as options.
+            let arg_path = dir
+                .canonicalize()
+                .ok()
+                .and_then(|root| full.strip_prefix(&root).ok().map(Path::to_path_buf))
+                .map(|rel| format!("./{}", rel.to_string_lossy().replace('\\', "/")))
+                .unwrap_or_else(|| full.to_string_lossy().into_owned());
+            run_textconv(dir, &command, Path::new(&arg_path))?
         }
     };
     let truncated = text.len() > MAX_TEXT;
@@ -84,7 +92,16 @@ fn shell() -> Command {
             if let Some(root) = exec.ancestors().nth(3) {
                 for sh in [root.join("usr").join("bin").join("sh.exe"), root.join("bin").join("sh.exe")] {
                     if sh.is_file() {
-                        return Command::new(sh);
+                        let mut cmd = Command::new(&sh);
+                        // Prepend Git's usr/bin to PATH like git itself does, so sh finds standard tools (tr, sed, etc.)
+                        if let Some(bin_dir) = sh.parent() {
+                            let existing = std::env::var_os("PATH").unwrap_or_default();
+                            let paths = std::iter::once(bin_dir.to_path_buf()).chain(std::env::split_paths(&existing));
+                            if let Ok(joined) = std::env::join_paths(paths) {
+                                cmd.env("PATH", joined);
+                            }
+                        }
+                        return cmd;
                     }
                 }
             }
@@ -243,11 +260,11 @@ fn load(dir: &Path, id: String) -> Plugin {
     p
 }
 
-/// A file a plugin page asks for (`<id>/<path>`), only inside that plugin's folder
+/// A file a plugin page asks for (`<id>/<path>`), only inside that plugin's folder (excluding hidden files and `manifest.json`)
 pub fn plugin_file(root: &Path, url_path: &str) -> Option<PathBuf> {
     let url_path = url_path.trim_start_matches('/');
     let (id, rest) = url_path.split_once('/')?;
-    if !valid_id(id) || !safe_rel(rest) {
+    if !valid_id(id) || !safe_rel(rest) || rest.split('/').any(|s| s.starts_with('.')) || rest.eq_ignore_ascii_case("manifest.json") {
         return None;
     }
     let dir = root.join(id);

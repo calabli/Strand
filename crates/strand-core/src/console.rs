@@ -77,7 +77,7 @@ fn buffer() -> &'static Mutex<VecDeque<Entry>> {
 
 /// Notify the UI about new entries
 pub fn set_sink(s: Sink) {
-    *SINK.write().unwrap() = Some(s);
+    *SINK.write().unwrap_or_else(|e| e.into_inner()) = Some(s);
 }
 
 /// Set the directory for local log files and delete log files older than 7 days
@@ -95,18 +95,18 @@ pub fn set_log_dir(dir: PathBuf) {
             }
         }
     }
-    *LOG_DIR.write().unwrap() = Some(dir);
+    *LOG_DIR.write().unwrap_or_else(|e| e.into_inner()) = Some(dir);
 }
 
 /// The latest entries (oldest to newest), at most `limit`
 pub fn tail(limit: usize) -> Vec<Entry> {
-    let b = buffer().lock().unwrap();
+    let b = buffer().lock().unwrap_or_else(|e| e.into_inner());
     b.iter().skip(b.len().saturating_sub(limit)).cloned().collect()
 }
 
 /// Clear the console (log files are untouched)
 pub fn clear() {
-    buffer().lock().unwrap().clear();
+    buffer().lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// Record one of the client's own operations (`#`)
@@ -168,7 +168,7 @@ impl Timer {
 fn push(kind: EntryKind, text: String, output: Vec<String>, more: usize, ok: bool, ms: Option<u64>) {
     let e = Entry { seq: SEQ.fetch_add(1, Ordering::SeqCst) + 1, time: now_ms(), kind, text, output, more, ok, ms };
     {
-        let mut b = buffer().lock().unwrap();
+        let mut b = buffer().lock().unwrap_or_else(|e| e.into_inner());
         b.push_back(e.clone());
         let mut total: usize = b.iter().map(Entry::lines).sum();
         while total > MAX_LINES && b.len() > 1 {
@@ -176,18 +176,25 @@ fn push(kind: EntryKind, text: String, output: Vec<String>, more: usize, ok: boo
         }
     }
     write_log(&e);
-    let sink = SINK.read().ok().and_then(|s| s.clone());
+    let sink = SINK.read().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(s) = sink {
         s(&e);
     }
 }
 
 fn write_log(e: &Entry) {
-    let Some(dir) = LOG_DIR.read().ok().and_then(|d| d.clone()) else { return };
+    let Some(dir) = LOG_DIR.read().unwrap_or_else(|e| e.into_inner()).clone() else { return };
     let secs = e.time / 1000;
     let (y, m, d) = civil(days(secs));
     let file = dir.join(format!("strand-{y:04}-{m:02}-{d:02}.log"));
-    let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) else { return };
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let Ok(mut f) = opts.open(file) else { return };
     let t = secs.rem_euclid(86_400);
     let stamp = format!("{:02}:{:02}:{:02}.{:03}Z", t / 3600, t / 60 % 60, t % 60, e.time.rem_euclid(1000));
     let head = match e.kind {
@@ -249,13 +256,15 @@ fn quote(a: &str) -> String {
 
 /// Mask credentials
 pub fn mask(text: &str) -> String {
-    static RE: OnceLock<[(regex::Regex, &'static str); 3]> = OnceLock::new();
+    static RE: OnceLock<[(regex::Regex, &'static str); 4]> = OnceLock::new();
     let res = RE.get_or_init(|| {
         [
-            // https://user:password@host → https://user:***@host; https://token@host → https://***@host
+            // https://user:password@host → https://user:***@host
             (regex::Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)([^/@\s:]+):([^/@\s]+)@").unwrap(), "${1}${2}:***@"),
+            // https://token@host → https://***@host (keep ssh://git@host intact)
+            (regex::Regex::new(r"(?i)(https?://)([^/@\s:]+)@").unwrap(), "${1}***@"),
             (regex::Regex::new(r"(?i)(authorization:\s*\S+\s+|authorization:\s*)\S+").unwrap(), "${1}***"),
-            (regex::Regex::new(r"(?i)\b(password|passwd|token|secret)=\S+").unwrap(), "${1}=***"),
+            (regex::Regex::new(r#"(?i)\b(password|passwd|token|secret|private_token|access_token|api_key)=('[^']*'|"[^"]*"|\S+)"#).unwrap(), "${1}=***"),
         ]
     });
     let mut s = text.to_string();
@@ -312,9 +321,11 @@ mod tests {
     #[test]
     fn masks_credentials() {
         assert_eq!(mask("git clone https://linxia:s3cret@example.com/r.git"), "git clone https://linxia:***@example.com/r.git");
+        assert_eq!(mask("git clone https://ghp_topsecret123@github.com/org/repo.git"), "git clone https://***@github.com/org/repo.git");
         assert_eq!(mask("ssh://git@example.com/r.git"), "ssh://git@example.com/r.git");
         assert_eq!(mask("-c http.extraHeader=Authorization: Bearer abc123"), "-c http.extraHeader=Authorization: Bearer ***");
         assert_eq!(mask("password=hunter2 username=x"), "password=*** username=x");
+        assert_eq!(mask("private_token=\"sec ret\" access_token=tok1 api_key='k2'"), "private_token=*** access_token=*** api_key=***");
     }
 
     #[test]

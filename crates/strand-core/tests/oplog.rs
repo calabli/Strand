@@ -268,3 +268,75 @@ fn external_changes_mark_affected_steps() {
     assert_eq!(top(&mut s).2.as_deref(), Some("a.txt 在别处被修改过"));
     assert_eq!(s.oplog_undo(None, false).unwrap_err().code, ErrorCode::StateDiverged);
 }
+
+/// Secondary ops during a conflict must not clobber the pending merge snapshot
+#[test]
+fn pending_op_not_overwritten_during_conflict() {
+    let d = repo();
+    let p = d.path();
+    git(p, &["switch", "-q", "-c", "side"]);
+    write(p, "a.txt", "side\n");
+    git(p, &["commit", "-qam", "side"]);
+    git(p, &["switch", "-q", "main"]);
+    write(p, "a.txt", "main\n");
+    git(p, &["commit", "-qam", "main"]);
+    let start = head(p);
+
+    let mut s = Session::open(p).unwrap();
+    let r = s.run_op("把 side 合并到 main", OpKind::Merge, |s| s.branch_merge("side"));
+    assert_eq!(r.unwrap_err().code, ErrorCode::Conflicts);
+    // Run another operation (e.g. creating a branch) while merge is paused in conflict
+    s.run_op("新建分支 tmp", OpKind::Branch, |s| s.branch_create("tmp", None, false)).unwrap();
+
+    write(p, "a.txt", "resolved\n");
+    git(p, &["add", "a.txt"]);
+    s.merge_finish().unwrap();
+    let op = s.op_finish_pending().unwrap().expect("pending merge op must survive secondary ops");
+    assert_eq!(op.label, "把 side 合并到 main");
+
+    s.oplog_undo(None, false).unwrap();
+    assert_eq!(head(p), start);
+    assert_eq!(read(p, "a.txt"), "main\n");
+}
+
+/// Deleting an annotated tag and running git gc must still allow undoing the tag deletion
+#[test]
+fn annotated_tag_survives_gc_for_undo() {
+    let d = repo();
+    let p = d.path();
+    git(p, &["tag", "-a", "v1.0", "-m", "release v1.0"]);
+    let tag_oid = git(p, &["rev-parse", "refs/tags/v1.0"]);
+
+    let mut s = Session::open(p).unwrap();
+    s.run_op("删除标签 v1.0", OpKind::Tag, |s| s.tag_delete("v1.0")).unwrap();
+    git(p, &["gc", "--prune=now", "-q"]);
+
+    s.oplog_undo(None, false).unwrap();
+    assert_eq!(git(p, &["rev-parse", "refs/tags/v1.0"]), tag_oid);
+    assert_eq!(git(p, &["cat-file", "-t", "refs/tags/v1.0"]), "tag");
+}
+
+/// Undoing a commit that replaced a directory with a regular file of the same name succeeds
+#[test]
+fn undo_file_to_directory_replacement() {
+    let d = repo();
+    let p = d.path();
+    write(p, "foo/bar.txt", "inside dir\n");
+    git(p, &["add", "foo/bar.txt"]);
+    git(p, &["commit", "-q", "-m", "add dir foo"]);
+
+    let mut s = Session::open(p).unwrap();
+    s.run_op("把目录换成文件", OpKind::Commit, |_s| {
+        std::fs::remove_dir_all(p.join("foo")).unwrap();
+        write(p, "foo", "now a file\n");
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "replace dir with file"]);
+        Ok(())
+    })
+    .unwrap();
+    assert!(p.join("foo").is_file());
+
+    s.oplog_undo(None, false).unwrap();
+    assert!(p.join("foo").is_dir());
+    assert_eq!(read(p, "foo/bar.txt"), "inside dir\n");
+}

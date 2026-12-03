@@ -43,8 +43,8 @@ fn norm(p: &Path) -> PathBuf {
 pub fn parse_list(text: &str, current: &Path) -> Vec<Worktree> {
     let cur = norm(current);
     let mut out = Vec::new();
-    for block in text.split("\n\n") {
-        let mut w = Worktree { path: String::new(), branch: None, head: String::new(), is_main: out.is_empty(), is_current: false, locked: false, prunable: false };
+    for (idx, block) in text.split("\n\n").enumerate() {
+        let mut w = Worktree { path: String::new(), branch: None, head: String::new(), is_main: idx == 0, is_current: false, locked: false, prunable: false };
         let mut bare = false;
         for line in block.lines() {
             let (k, v) = line.split_once(' ').unwrap_or((line, ""));
@@ -154,4 +154,18 @@ pub(crate) fn checked_out_elsewhere(e: CoreError, branch: &str) -> CoreError {
         return CoreError::new(ErrorCode::NotFound, format!("没有找到分支 {branch}"));
     }
     e
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_list_bare_repo_does_not_mark_linked_worktree_main() {
+        let raw = "worktree /tmp/repo.git\nbare\n\nworktree /tmp/wt-1\nHEAD 1111111111111111111111111111111111111111\nbranch refs/heads/main\n";
+        let list = parse_list(raw, Path::new("/tmp/wt-1"));
+        assert_eq!(list.len(), 1);
+        assert!(!list[0].is_main);
+        assert_eq!(list[0].branch.as_deref(), Some("main"));
+    }
 }

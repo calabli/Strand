@@ -89,6 +89,9 @@ impl Session {
     }
 }
 
+/// Cap raw `git grep` stdout to prevent OOM on huge matches
+const MAX_GREP_BYTES: usize = 16 << 20;
+
 /// Full-text search in project files (`git grep`). With `rev` empty, search the worktree (tracked plus untracked files not ignored), otherwise that revision.
 /// Binary files are skipped. Needs no Session: the command layer runs it in the background without holding the repository.
 pub fn project_search(dir: &Path, text: &str, regex: bool, case_sensitive: bool, rev: Option<&str>) -> Result<ProjectSearch> {
@@ -97,6 +100,23 @@ pub fn project_search(dir: &Path, text: &str, regex: bool, case_sensitive: bool,
     }
     // Check with Rust's regex first so an invalid one gets a consistent message (git's -P syntax is mostly the same)
     let re = search_regex(text, regex, case_sensitive)?;
+    // Validate and resolve `rev` to an object id before passing it to `git grep` so a `-`-prefixed string can never inject flags (e.g. --open-files-in-pager)
+    let resolved = match rev {
+        Some(r) => {
+            if r.is_empty() || r.starts_with('-') {
+                return Err(CoreError::new(ErrorCode::InvalidRange, format!("版本不对：{r}")));
+            }
+            let spec = format!("{r}^{{tree}}");
+            let oid = git_cli::run(dir, &["rev-parse", "--verify", "-q", "--end-of-options", &spec], None)
+                .map_err(|_| CoreError::new(ErrorCode::NotFound, format!("找不到 {r}")))?;
+            let oid = oid.trim().to_string();
+            if oid.is_empty() || oid.starts_with('-') {
+                return Err(CoreError::new(ErrorCode::NotFound, format!("找不到 {r}")));
+            }
+            Some(oid)
+        }
+        None => None,
+    };
     let mut args: Vec<&str> = vec!["grep", "-n", "-z", "-I", "--no-color", "--full-name"];
     if !case_sensitive {
         args.push("-i");
@@ -104,21 +124,28 @@ pub fn project_search(dir: &Path, text: &str, regex: bool, case_sensitive: bool,
     args.push(if regex { "-P" } else { "-F" });
     args.push("-e");
     args.push(text);
-    match rev {
-        Some(r) => args.push(r),
-        None => args.push("--untracked"),
+    match resolved.as_deref() {
+        Some(r) => {
+            args.push("--end-of-options");
+            args.push(r);
+            args.push("--");
+        }
+        None => {
+            args.push("--untracked");
+            args.push("--");
+        }
     }
-    let mut out = grep(dir, &args)?;
-    if out.is_none() && regex {
+    let mut res = grep(dir, &args)?;
+    if res.is_none() && regex {
         // Fall back to -E (POSIX extended regex) when -P isn't available (git built without PCRE)
         let alt: Vec<&str> = args.iter().map(|a| if *a == "-P" { "-E" } else { a }).collect();
-        out = grep(dir, &alt)?;
+        res = grep(dir, &alt)?;
     }
-    let out = out.unwrap_or_default();
-    let prefix = rev.map(|r| format!("{r}:"));
+    let (out, cap_hit) = res.unwrap_or_default();
+    let prefix = resolved.as_deref().map(|r| format!("{r}:"));
     let mut files: Vec<SearchFile> = Vec::new();
     let mut total = 0;
-    let mut truncated = false;
+    let mut truncated = cap_hit;
     for rec in out.split('\n').filter(|r| !r.is_empty()) {
         let mut parts = rec.splitn(3, '\0');
         let (Some(path), Some(line), Some(body)) = (parts.next(), parts.next(), parts.next()) else { continue };
@@ -145,18 +172,63 @@ pub fn project_search(dir: &Path, text: &str, regex: bool, case_sensitive: bool,
     Ok(ProjectSearch { files, total, truncated })
 }
 
-/// Run git grep once: output on matches, empty string with no matches; None when `-P` isn't supported
-fn grep(dir: &Path, args: &[&str]) -> Result<Option<String>> {
+/// Run git grep once: `(output, capped)` on matches, empty string with no matches; None when `-P` isn't supported
+fn grep(dir: &Path, args: &[&str]) -> Result<Option<(String, bool)>> {
+    use std::io::Read;
+    use std::process::Stdio;
     let mut cmd = std::process::Command::new("git");
-    cmd.args(args).current_dir(dir).stdin(std::process::Stdio::null()).env("GIT_NO_LAZY_FETCH", "1");
+    cmd.args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("LC_MESSAGES", "C")
+        .env("LANGUAGE", "C");
     git_cli::hide_console(&mut cmd);
-    let o = cmd.output().map_err(|e| CoreError::new(ErrorCode::GitMissing, "没有找到 Git，请先安装").with_detail(serde_json::json!({ "source": e.to_string() })))?;
-    match o.status.code() {
-        Some(0) => Ok(Some(String::from_utf8_lossy(&o.stdout).into_owned())),
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| CoreError::new(ErrorCode::GitMissing, "没有找到 Git，请先安装").with_detail(serde_json::json!({ "source": e.to_string() })))?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let (buf, capped, err_bytes) = std::thread::scope(|sc| {
+        let eh = sc.spawn(move || {
+            let mut b = Vec::new();
+            if let Some(s) = stderr.as_mut() {
+                let _ = s.take(64 << 10).read_to_end(&mut b);
+                let _ = std::io::copy(s, &mut std::io::sink());
+            }
+            b
+        });
+        let mut b = Vec::new();
+        let mut capped = false;
+        if let Some(s) = stdout.as_mut() {
+            let _ = s.take((MAX_GREP_BYTES + 1) as u64).read_to_end(&mut b);
+            if b.len() > MAX_GREP_BYTES {
+                capped = true;
+                b.truncate(MAX_GREP_BYTES);
+                let _ = child.kill();
+            }
+        }
+        drop(stdout);
+        let status = child.wait();
+        let err = eh.join().unwrap_or_default();
+        ((b, status), capped, err)
+    });
+    let (mut bytes, status) = buf;
+    if capped {
+        if let Some(nl) = bytes.iter().rposition(|&c| c == b'\n') {
+            bytes.truncate(nl);
+        }
+        return Ok(Some((String::from_utf8_lossy(&bytes).into_owned(), true)));
+    }
+    let status = status.map_err(|e| CoreError::git("搜索失败", e))?;
+    match status.code() {
+        Some(0) => Ok(Some((String::from_utf8_lossy(&bytes).into_owned(), false))),
         // No matches
-        Some(1) => Ok(Some(String::new())),
+        Some(1) => Ok(Some((String::new(), false))),
         _ => {
-            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            let err = String::from_utf8_lossy(&err_bytes).trim().to_string();
             if args.contains(&"-P") && (err.contains("PCRE") || err.contains("perl")) {
                 return Ok(None);
             }

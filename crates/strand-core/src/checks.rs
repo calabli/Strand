@@ -172,13 +172,14 @@ fn suggest(dir: &Path) -> (Vec<String>, Vec<String>) {
     (f, c)
 }
 
-/// Quoting for the shell
+/// Quoting for the shell; prefix `-`-leading paths with `./` so filenames never get parsed as CLI flags
 fn quote(p: &str) -> String {
+    let safe = if p.starts_with('-') { format!("./{p}") } else { p.to_string() };
     if cfg!(windows) {
         // cmd.exe expands %VAR% even inside double quotes; break out of quotes to escape % with ^%
-        format!("\"{}\"", p.replace('"', "\"\"").replace('%', "\"^%\""))
+        format!("\"{}\"", safe.replace('"', "\"\"").replace('%', "\"^%\""))
     } else {
-        format!("'{}'", p.replace('\'', "'\\''"))
+        format!("'{}'", safe.replace('\'', "'\\''"))
     }
 }
 
@@ -188,15 +189,28 @@ pub fn run(dir: &Path, kind: CheckKind, command: &str, files: &[String], cancel:
     if command.is_empty() {
         return Err(CoreError::new(ErrorCode::NotFound, "还没有设置要运行的命令"));
     }
+    for f in files {
+        crate::file_history::check_rel_path(f)?;
+        if f.contains(['\r', '\n', '\0']) || (cfg!(windows) && f.contains('"')) {
+            return Err(CoreError::new(ErrorCode::InvalidName, format!("不能检查这个路径：{f}")));
+        }
+    }
     let line = command.replace("{files}", &files.iter().map(|f| quote(f)).collect::<Vec<_>>().join(" "));
     // Record file contents before formatting and compare afterwards
     let before: HashMap<&String, Option<Vec<u8>>> =
         if kind == CheckKind::Format { files.iter().map(|f| (f, std::fs::read(dir.join(f)).ok())).collect() } else { HashMap::new() };
 
     let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.arg("/C").arg(&line);
-        c
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let mut c = Command::new("cmd");
+            // Pass `/C "<line>"` via raw_arg so MSVC escaping doesn't corrupt inner quotes produced by `quote()`
+            c.arg("/C").raw_arg(format!("\"{line}\""));
+            c
+        }
+        #[cfg(not(windows))]
+        unreachable!()
     } else {
         let mut c = Command::new("sh");
         c.arg("-c").arg(&line);
@@ -220,14 +234,16 @@ pub fn run(dir: &Path, kind: CheckKind, command: &str, files: &[String], cancel:
     let read_out = std::thread::spawn(move || {
         let mut b = Vec::new();
         if let Some(p) = out_pipe.as_mut() {
-            let _ = p.read_to_end(&mut b);
+            let _ = p.take((MAX_OUTPUT + 1) as u64).read_to_end(&mut b);
+            let _ = std::io::copy(p, &mut std::io::sink());
         }
         b
     });
     let read_err = std::thread::spawn(move || {
         let mut b = Vec::new();
         if let Some(p) = err_pipe.as_mut() {
-            let _ = p.read_to_end(&mut b);
+            let _ = p.take((MAX_OUTPUT + 1) as u64).read_to_end(&mut b);
+            let _ = std::io::copy(p, &mut std::io::sink());
         }
         b
     });
@@ -329,11 +345,18 @@ pub fn parse_issues(dir: &Path, output: &str) -> Vec<CheckIssue> {
     let root = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     let rel = |p: &str| -> Option<String> {
         let p = p.trim().trim_start_matches("./");
-        if p.is_empty() || p.len() > 400 {
+        if p.is_empty() || p.len() > 400 || p.starts_with(r"\\") || p.starts_with("//") {
             return None;
         }
         let path = Path::new(p);
-        let abs = if path.is_absolute() { path.to_path_buf() } else { root.join(path) };
+        let abs = if path.is_absolute() {
+            if !path.starts_with(&root) && !path.starts_with(dir) {
+                return None;
+            }
+            path.to_path_buf()
+        } else {
+            root.join(path)
+        };
         if !abs.is_file() {
             return None;
         }

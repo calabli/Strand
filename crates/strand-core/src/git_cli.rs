@@ -59,6 +59,11 @@ pub fn run(dir: &std::path::Path, args: &[&str], stdin: Option<&str>) -> crate::
 
 /// Same as [`run`], also setting some environment variables (e.g. `GIT_SEQUENCE_EDITOR` for interactive rebase).
 pub fn run_env(dir: &std::path::Path, args: &[&str], stdin: Option<&str>, envs: &[(&str, &str)]) -> crate::Result<String> {
+    run_bytes(dir, args, stdin.map(str::as_bytes), envs)
+}
+
+/// Same as [`run_env`], accepting raw bytes on stdin (e.g. for `git hash-object --stdin`).
+pub(crate) fn run_bytes(dir: &std::path::Path, args: &[&str], stdin: Option<&[u8]>, envs: &[(&str, &str)]) -> crate::Result<String> {
     use std::io::Write;
     use std::process::Stdio;
 
@@ -68,9 +73,12 @@ pub fn run_env(dir: &std::path::Path, args: &[&str], stdin: Option<&str>, envs: 
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        // Never open an editor or credential prompt; interactive steps are handled by the UI
+        // Never open an editor or credential prompt; interactive steps are handled by the UI.
+        // Force English diagnostic messages so parsers and error classifiers work on localized systems.
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_EDITOR", "true");
+        .env("GIT_EDITOR", "true")
+        .env("LC_MESSAGES", "C")
+        .env("LANGUAGE", "C");
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -80,21 +88,38 @@ pub fn run_env(dir: &std::path::Path, args: &[&str], stdin: Option<&str>, envs: 
         crate::CoreError::new(crate::ErrorCode::GitMissing, "没有找到 Git，请先安装")
             .with_detail(serde_json::json!({ "source": e.to_string() }))
     })?;
-    if let Some(input) = stdin
-        && let Some(mut s) = child.stdin.take()
-    {
-        s.write_all(input.as_bytes()).map_err(|e| crate::CoreError::git("向 git 传递输入失败", e))?;
-    }
-    let out = child.wait_with_output().map_err(|e| crate::CoreError::git("等待 git 结束失败", e))?;
+    // Write stdin on a scoped thread concurrently with draining stdout/stderr so large inputs never deadlock on small OS pipe buffers.
+    let child_stdin = child.stdin.take();
+    let (write_res, out_res) = std::thread::scope(|sc| {
+        let wh = stdin.zip(child_stdin).map(|(input, mut s)| {
+            sc.spawn(move || {
+                let r = s.write_all(input);
+                drop(s);
+                r
+            })
+        });
+        let out = child.wait_with_output();
+        let wr = wh.map(|h| h.join().unwrap_or(Ok(())));
+        (wr, out)
+    });
+    let out = out_res.map_err(|e| crate::CoreError::git("等待 git 结束失败", e))?;
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    timer.done(args, &stdout, &String::from_utf8_lossy(&out.stderr), out.status.success());
+    let stderr_raw = String::from_utf8_lossy(&out.stderr);
+    timer.done(args, &stdout, &stderr_raw, out.status.success());
     if out.status.success() {
+        if let Some(Err(e)) = write_res
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(crate::CoreError::git("向 git 传递输入失败", e));
+        }
         Ok(stdout)
     } else {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stderr = crate::console::mask(stderr_raw.trim());
+        let stdout = crate::console::mask(&stdout);
+        let masked_args: Vec<String> = args.iter().map(|a| crate::console::mask(a)).collect();
         let first = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("git 命令失败").to_string();
         Err(crate::CoreError::new(crate::ErrorCode::GitFailed, first).with_detail(serde_json::json!({
-            "args": args,
+            "args": masked_args,
             "stderr": stderr,
             "stdout": stdout,
         })))

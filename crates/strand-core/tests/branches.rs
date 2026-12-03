@@ -327,3 +327,19 @@ fn worktree_file_paths() {
     assert!(runs_when_opened("tools/build.sh") && runs_when_opened("Setup.EXE") && runs_when_opened("x/Run.command"));
     assert!(!runs_when_opened("src/main.rs") && !runs_when_opened("README.md") && !runs_when_opened("Makefile"));
 }
+
+#[test]
+fn tag_commands_reject_dash_prefixed_names() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    git(p, &["init", "-q", "-b", "main"]);
+    git(p, &["config", "user.name", "林夏"]);
+    git(p, &["config", "user.email", "linxia@example.com"]);
+    write(p, "a.txt", "a\n");
+    git(p, &["add", "."]);
+    git(p, &["commit", "-q", "-m", "init"]);
+    let s = Session::open(p).unwrap();
+    assert_eq!(s.tag_create("-f", "HEAD", None, false).unwrap_err().code, ErrorCode::InvalidName);
+    assert_eq!(s.tag_create("--delete", "HEAD", None, false).unwrap_err().code, ErrorCode::InvalidName);
+    assert_eq!(s.tag_delete("-d").unwrap_err().code, ErrorCode::InvalidName);
+}

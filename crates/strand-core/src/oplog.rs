@@ -96,9 +96,11 @@ pub struct WorktreeSnap {
 /// Things to record beyond a normal snapshot. Snapshots only cover tracked files; untracked files and worktrees must be declared by the operation:
 /// - `files`: paths involved in adding to version control, adding to ignore rules, deleting untracked files;
 /// - `worktrees`: creating and removing worktrees.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OpScope {
+    #[serde(default)]
     pub files: Vec<String>,
+    #[serde(default)]
     pub worktrees: bool,
 }
 
@@ -153,6 +155,8 @@ struct Pending {
     label: String,
     kind: OpKind,
     before: Snapshot,
+    #[serde(default)]
+    scope: OpScope,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -213,8 +217,16 @@ impl Session {
         if self.oplog.file.is_none() {
             let path = self.oplog_dir()?.join("oplog.json");
             let mut f: File = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-            // The redo list isn't kept across restarts
+            // The redo list isn't kept across restarts; also release keep refs of dropped undone entries
+            let dropped: Vec<u64> = f.entries.iter().filter(|e| e.undone).map(|e| e.id).collect();
             f.entries.retain(|e| !e.undone);
+            if !dropped.is_empty()
+                && let Ok(repo) = self.git2()
+            {
+                for id in dropped {
+                    delete_keep_refs(&repo, id);
+                }
+            }
             self.oplog.file = Some(f);
         }
         Ok(self.oplog.file.as_mut().expect("刚读过"))
@@ -233,7 +245,7 @@ impl Session {
     /// A snapshot of the repository now. Tree objects are written to the object database.
     pub fn snapshot(&self) -> Result<Snapshot> {
         let repo = self.git2()?;
-        let trees = if repo.is_bare() { (None, None) } else { snapshot_trees(repo.path(), self.path(), &self.oplog_dir()?, None) };
+        let trees = if repo.is_bare() { (None, None) } else { snapshot_trees(repo.path(), self.path(), &self.oplog_dir()?, None)? };
         self.snapshot_with(trees)
     }
 
@@ -308,6 +320,7 @@ impl Session {
         let before = self.snapshot()?;
         crate::console::note(label);
         let r = f(self);
+        self.invalidate_status_cache();
         let op = self.op_end(label, kind, before);
         let t = r?;
         Ok((t, op?))
@@ -318,6 +331,7 @@ impl Session {
         let before = self.snapshot_scoped(scope)?;
         crate::console::note(label);
         let r = f(self);
+        self.invalidate_status_cache();
         let op = self.op_end_scoped(label, kind, before, scope);
         let t = r?;
         Ok((t, op?))
@@ -329,6 +343,7 @@ impl Session {
         let before = self.snapshot()?;
         crate::console::note(label);
         let r = f(self);
+        self.invalidate_status_cache();
         let op = self.op_end_reload(label, kind, before);
         let t = r?;
         Ok((t, op?))
@@ -358,13 +373,13 @@ impl Session {
                     (trees, crate::worktree::status_at(&workdir, pre.as_deref()).ok())
                 });
                 let reloaded = self.reload();
-                (h.join().unwrap_or(((None, None), None)), reloaded)
+                (h.join().unwrap_or_else(|_| (Err(CoreError::new(ErrorCode::GitFailed, "拍快照失败")), None)), reloaded)
             });
             reloaded?;
             if let (Some(st), Ok(mut c)) = (status, self.status_cache.lock()) {
                 *c = Some((std::time::Instant::now(), st));
             }
-            trees
+            trees?
         };
         let after = self.snapshot_with(trees)?;
         if after == before {
@@ -380,8 +395,12 @@ impl Session {
 
     fn op_end_scoped(&mut self, label: &str, kind: OpKind, before: Snapshot, scope: &OpScope) -> Result<Option<OpInfo>> {
         if self.state()?.state != RepoMode::Normal {
-            self.oplog_file()?.pending = Some(Pending { label: label.to_string(), kind, before });
-            self.oplog_save()?;
+            // Never overwrite an already-recorded pre-conflict snapshot when secondary ops (e.g. create branch/tag) run mid-conflict
+            let f = self.oplog_file()?;
+            if f.pending.is_none() {
+                f.pending = Some(Pending { label: label.to_string(), kind, before, scope: scope.clone() });
+                self.oplog_save()?;
+            }
             return Ok(None);
         }
         // A merge that stopped on conflicts and was later aborted elsewhere: its recorded before snapshot is no longer useful
@@ -408,7 +427,7 @@ impl Session {
             return Ok(None);
         }
         let Some(p) = self.oplog_file()?.pending.take() else { return Ok(None) };
-        let after = self.snapshot()?;
+        let after = self.snapshot_scoped(&p.scope)?;
         if after == p.before {
             self.oplog_save()?;
             return Ok(None);
@@ -490,17 +509,17 @@ impl Session {
             conflict: s.conflict.clone(),
         };
         let (b, a) = (side(&before), side(&after));
+        let next_id = self.oplog_file()?.next_id + 1;
+        let entry = Entry { id: next_id, label: label.to_string(), kind, time: now(), before: b, after: a, undoable, undone: false, reason: None };
+        let op = info(&entry);
+        // Write keep refs first before mutating in-memory entries or pruning earlier keep refs
+        self.keep(&entry)?;
         // A new write operation clears the redo list
         self.oplog.redo.clear();
-        let dropped: Vec<u64> = self.oplog_file()?.entries.iter().filter(|e| e.undone).map(|e| e.id).collect();
         let f = self.oplog_file()?;
+        let dropped: Vec<u64> = f.entries.iter().filter(|e| e.undone).map(|e| e.id).collect();
         f.entries.retain(|e| !e.undone);
-        f.next_id += 1;
-        let id = f.next_id;
-        let entry = Entry { id, label: label.to_string(), kind, time: now(), before: b, after: a, undoable, undone: false, reason: None };
-        let op = info(&entry);
-        let keep = self.keep(&entry);
-        let f = self.oplog_file()?;
+        f.next_id = next_id;
         f.entries.push(entry);
         // Prune old entries
         let cutoff = now() - MAX_AGE_SECS;
@@ -510,11 +529,8 @@ impl Session {
         }
         let repo = self.git2()?;
         for id in pruned {
-            if let Ok(mut r) = repo.find_reference(&format!("{KEEP_PREFIX}{id}")) {
-                let _ = r.delete();
-            }
+            delete_keep_refs(&repo, id);
         }
-        keep?;
         self.oplog_save()?;
         Ok(op)
     }
@@ -542,6 +558,8 @@ impl Session {
         let tree = repo.find_tree(tb.write().map_err(git_err("保存快照失败"))?).map_err(git_err("保存快照失败"))?;
         let mut parents: Vec<git2::Commit> = Vec::new();
         let mut seen = BTreeSet::new();
+        let mut extra_tags: Vec<git2::Oid> = Vec::new();
+        let mut seen_tags = BTreeSet::new();
         let ids = [&e.before, &e.after].into_iter().flat_map(|s| {
             let head = match &s.head {
                 HeadRef::Detached(id) => Some(id.clone()),
@@ -554,7 +572,12 @@ impl Session {
         });
         for id in ids {
             let Ok(oid) = git2::Oid::from_str(&id) else { continue };
-            let Ok(c) = repo.find_object(oid, None).and_then(|o| o.peel_to_commit()) else { continue };
+            let Ok(obj) = repo.find_object(oid, None) else { continue };
+            // Pin annotated tag objects separately so `git gc` doesn't prune them before tag-delete undo
+            if obj.kind() == Some(git2::ObjectType::Tag) && seen_tags.insert(oid) {
+                extra_tags.push(oid);
+            }
+            let Ok(c) = obj.peel_to_commit() else { continue };
             if seen.insert(c.id()) {
                 parents.push(c);
             }
@@ -565,6 +588,10 @@ impl Session {
             .commit(None, &sig, &sig, &format!("strand op {}: {}", e.id, e.label), &tree, &refs)
             .map_err(git_err("保存快照失败"))?;
         repo.reference(&format!("{KEEP_PREFIX}{}", e.id), c, true, "strand: keep op snapshot").map_err(git_err("保存快照失败"))?;
+        for (i, tag_oid) in extra_tags.into_iter().enumerate() {
+            repo.reference(&format!("{KEEP_PREFIX}{}-tag-{i}", e.id), tag_oid, true, "strand: keep tag snapshot")
+                .map_err(git_err("保存快照失败"))?;
+        }
         Ok(())
     }
 
@@ -644,13 +671,16 @@ impl Session {
         }
         let root = self.path();
         for (p, want) in changes(&repo, &e.before.worktree, &a.worktree) {
+            // Submodule gitlinks (0o160000) aren't regular files managed by oplog worktree snapshots
+            if matches!(want, Some((_, 0o160000))) {
+                continue;
+            }
             let full = root.join(&p);
-            let now = std::fs::read(&full).ok().and_then(|b| git2::Oid::hash_object(git2::ObjectType::Blob, &b).ok());
             // Content only; symlinks and file modes are left to the full check on undo
             let same = match want {
-                Some((id, mode)) if mode != 0o120000 => now == Some(id),
+                Some((id, mode)) if mode != 0o120000 => worktree_matches_blob(&repo, root, &p, &full, id),
                 Some(_) => true,
-                None => !full.exists(),
+                None => !full.exists() || full.is_dir(),
             };
             if !same {
                 return Some(format!("{p} 在别处被修改过"));
@@ -790,6 +820,7 @@ impl Session {
             crate::git_cli::run(self.path(), &["worktree", "remove", &w.path], None)?;
         }
         apply(&repo, to, &plan, self.path())?;
+        self.invalidate_status_cache();
         for w in &plan.add_worktrees {
             match (&w.branch, &w.detached) {
                 (Some(b), _) => crate::git_cli::run(self.path(), &["worktree", "add", &w.path, b], None)?,
@@ -937,15 +968,61 @@ fn conflict_commits(repo: &git2::Repository, tree: &str) -> Vec<String> {
     out
 }
 
-/// The tree for tracked worktree files: copy the index, refresh it from worktree content and write it as a tree (the real index is untouched)
+fn delete_keep_refs(repo: &git2::Repository, id: u64) {
+    let exact = format!("{KEEP_PREFIX}{id}");
+    let prefix = format!("{KEEP_PREFIX}{id}-");
+    let names: Vec<String> = repo
+        .references_glob(&format!("{KEEP_PREFIX}*"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|r| r.name().ok().map(str::to_string))
+        .filter(|n| *n == exact || n.starts_with(&prefix))
+        .collect();
+    for name in names {
+        if let Ok(mut r) = repo.find_reference(&name) {
+            let _ = r.delete();
+        }
+    }
+}
+
+/// Whether the on-disk worktree file matches the stored Git blob `id`, accounting for `core.autocrlf`, `.gitattributes` clean filters, and Git LFS.
+fn worktree_matches_blob(repo: &git2::Repository, root: &Path, rel: &str, full: &Path, id: git2::Oid) -> bool {
+    let Ok(raw) = std::fs::read(full) else { return false };
+    // Fast path: raw bytes match the blob directly (common case on Unix and LF files)
+    if git2::Oid::hash_object(git2::ObjectType::Blob, &raw).ok() == Some(id) {
+        return true;
+    }
+    // LFS pointer stored in tree while real content is on disk
+    if let Ok(blob) = repo.find_blob(id)
+        && let Some(ptr) = crate::lfs::parse_pointer(blob.content())
+        && crate::lfs::resolve_bytes(repo, blob.content().to_vec()) == raw
+        && ptr.size as usize == raw.len()
+    {
+        return true;
+    }
+    // Slow path (Windows core.autocrlf=true or .gitattributes clean filters): hash through Git's clean filter
+    let path_arg = format!("--path={rel}");
+    crate::git_cli::run_bytes(root, &["hash-object", "--stdin", &path_arg], Some(&raw), &[])
+        .ok()
+        .and_then(|s| git2::Oid::from_str(s.trim()).ok())
+        == Some(id)
+}
+
 /// The expensive parts of a snapshot: the index tree and the worktree tree. They're independent, so they're computed on two threads (spec §15: writes finish within 500 ms on large repositories)
-fn snapshot_trees(git_dir: &Path, workdir: &Path, scratch: &Path, pre: Option<&str>) -> (Option<String>, Option<String>) {
+fn snapshot_trees(git_dir: &Path, workdir: &Path, scratch: &Path, pre: Option<&str>) -> Result<(Option<String>, Option<String>)> {
     std::thread::scope(|sc| {
-        let wt = sc.spawn(|| worktree_tree(git_dir, workdir, scratch, pre).ok());
-        let index = git2::Repository::open(git_dir)
-            .ok()
-            .and_then(|r| r.index().ok().and_then(|mut i| i.write_tree_to(&r).ok()));
-        (index.map(|t| t.to_string()), wt.join().ok().flatten().map(|t| t.to_string()))
+        let wt = sc.spawn(|| worktree_tree(git_dir, workdir, scratch, pre));
+        let index: Result<Option<String>> = (|| {
+            let r = git2::Repository::open(git_dir).map_err(git_err("拍快照失败"))?;
+            let mut i = r.index().map_err(git_err("拍快照失败"))?;
+            if i.has_conflicts() {
+                return Ok(None);
+            }
+            Ok(Some(i.write_tree_to(&r).map_err(git_err("拍快照失败"))?.to_string()))
+        })();
+        let wt = wt.join().map_err(|_| CoreError::new(ErrorCode::GitFailed, "拍快照失败"))??;
+        Ok((index?, Some(wt.to_string())))
     })
 }
 
@@ -985,7 +1062,25 @@ fn worktree_tree(git_dir: &Path, workdir: &Path, scratch: &Path, pre: Option<&st
                 }
             }
         }
-        None => idx.update_all(["*"].iter(), None).map_err(git_err("拍快照失败"))?,
+        None => {
+            idx.update_all(["*"].iter(), None).map_err(git_err("拍快照失败"))?;
+            // Conflict-deleted files can still leave stage 1/2/3 entries in the scratch copy; clear them so write_tree_to succeeds
+            if idx.has_conflicts() {
+                let paths: Vec<Vec<u8>> = idx
+                    .conflicts()
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .flat_map(|c| [c.our, c.their, c.ancestor])
+                    .flatten()
+                    .map(|e| e.path)
+                    .collect();
+                for p in paths {
+                    let _ = idx.conflict_remove(Path::new(&*String::from_utf8_lossy(&p)));
+                }
+            }
+        }
     }
     let t = idx.write_tree_to(&handle).map_err(git_err("拍快照失败"));
     let _ = std::fs::remove_file(&tmp);
@@ -1098,7 +1193,24 @@ fn check(repo: &git2::Repository, from: &Side, to: &Side, cur: &Snapshot) -> std
     if from.shelf.as_ref().is_some_and(|s| *s != cur.shelf) {
         bad.push("暂存架".to_string());
     }
-    let index = changes(repo, &from.index, &to.index);
+    if !repo.is_bare() {
+        // Never diff a valid tree against a missing/unresolvable tree (which would treat the missing side as empty and wipe files)
+        if to.conflict.is_none() && (tree_of(repo, &from.index).is_none() || tree_of(repo, &to.index).is_none()) {
+            bad.push("索引".to_string());
+        }
+        if tree_of(repo, &from.worktree).is_none() || tree_of(repo, &to.worktree).is_none() {
+            bad.push("工作区".to_string());
+        }
+        // Verify all non-deleted target refs still exist in the ODB (e.g. annotated tag objects weren't GC'd)
+        for (k, v) in &to.refs {
+            if let Some(id) = v
+                && git2::Oid::from_str(id).ok().and_then(|o| repo.find_object(o, None).ok()).is_none()
+            {
+                bad.push(k.clone());
+            }
+        }
+    }
+    let index = if to.conflict.is_some() { FileSet::new() } else { changes(repo, &from.index, &to.index) };
     let mut worktree = changes(repo, &from.worktree, &to.worktree);
     // Extra recorded files: their current state must equal from; they decide what these paths become, the tracked-file trees aren't consulted
     let mut files = FileSet::new();
@@ -1137,14 +1249,17 @@ fn check(repo: &git2::Repository, from: &Side, to: &Side, cur: &Snapshot) -> std
     if let Some(root) = repo.workdir() {
         let tracked_now = tree_of(repo, &cur.worktree);
         for (p, target) in &worktree {
-            let Some((blob, _)) = target else { continue };
+            let Some((blob, mode)) = target else { continue };
+            if *mode == 0o160000 {
+                continue;
+            }
             let on_disk = root.join(p);
             let tracked = tracked_now.as_ref().is_some_and(|t| t.get_path(Path::new(p)).is_ok());
-            if !tracked && on_disk.is_file() {
-                let same = std::fs::read(&on_disk).ok().and_then(|b| git2::Oid::hash_object(git2::ObjectType::Blob, &b).ok()) == Some(*blob);
-                if !same {
-                    bad.push(p.clone());
-                }
+            if !tracked
+                && on_disk.is_file()
+                && !worktree_matches_blob(repo, root, p, &on_disk, *blob)
+            {
+                bad.push(p.clone());
             }
         }
     }
@@ -1155,6 +1270,18 @@ fn check(repo: &git2::Repository, from: &Side, to: &Side, cur: &Snapshot) -> std
 
 /// Restore: refs, HEAD, index, worktree
 fn apply(repo: &git2::Repository, to: &Side, plan: &Plan, root: &Path) -> Result<()> {
+    // Pre-validate all target blobs exist before mutating refs, HEAD, or index so failures don't leave the repo half-restored
+    if !repo.is_bare() {
+        for set in [&plan.worktree, &plan.files] {
+            for v in set.values() {
+                if let Some((id, mode)) = v
+                    && *mode != 0o160000
+                {
+                    repo.find_blob(*id).map_err(git_err("恢复文件失败"))?;
+                }
+            }
+        }
+    }
     let msg = "strand: undo/redo";
     // Refs: delete first, then create, so parent/child names like a and a/b don't block each other
     for (k, v) in &to.refs {
@@ -1196,31 +1323,42 @@ fn apply(repo: &git2::Repository, to: &Side, plan: &Plan, root: &Path) -> Result
 
 /// Write these worktree files as they are in the target (`None` deletes)
 fn write_set(repo: &git2::Repository, root: &Path, set: &FileSet) -> Result<()> {
+    // Pass 1: remove deleted files and now-empty directories first so directory-to-file replacements (`foo/bar` -> `foo`) don't hit EISDIR
     for (p, v) in set {
-        let full = root.join(p);
-        match v {
-            Some((id, mode)) => {
-                let blob = repo.find_blob(*id).map_err(git_err("恢复文件失败"))?;
-                if let Some(dir) = full.parent() {
-                    std::fs::create_dir_all(dir).map_err(|e| CoreError::git("恢复文件失败", e))?;
-                }
-                let _ = std::fs::remove_file(&full);
-                write_file(&full, blob.content(), *mode)?;
-            }
-            None => {
-                if full.is_file() || full.is_symlink() {
-                    std::fs::remove_file(&full).map_err(|e| CoreError::git("恢复文件失败", e))?;
-                }
-                // Remove parent directories that became empty as a result
-                let mut dir = full.parent();
-                while let Some(d) = dir {
-                    if d == root || std::fs::remove_dir(d).is_err() {
-                        break;
-                    }
-                    dir = d.parent();
-                }
-            }
+        if v.is_some() {
+            continue;
         }
+        let full = root.join(p);
+        if full.is_file() || full.is_symlink() {
+            std::fs::remove_file(&full).map_err(|e| CoreError::git("恢复文件失败", e))?;
+        }
+        let mut dir = full.parent();
+        while let Some(d) = dir {
+            if d == root || std::fs::remove_dir(d).is_err() {
+                break;
+            }
+            dir = d.parent();
+        }
+    }
+    // Pass 2: write target files (skipping submodule gitlinks 0o160000)
+    for (p, v) in set {
+        let Some((id, mode)) = v else { continue };
+        if *mode == 0o160000 {
+            continue;
+        }
+        let full = root.join(p);
+        let blob = repo.find_blob(*id).map_err(git_err("恢复文件失败"))?;
+        if let Some(dir) = full.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| CoreError::git("恢复文件失败", e))?;
+        }
+        let _ = std::fs::remove_file(&full);
+        let raw = blob.content();
+        let data = if *mode != 0o120000 && crate::lfs::parse_pointer(raw).is_some() {
+            crate::lfs::resolve_bytes(repo, raw.to_vec())
+        } else {
+            raw.to_vec()
+        };
+        write_file(&full, &data, *mode)?;
     }
     Ok(())
 }
@@ -1234,6 +1372,7 @@ fn rebuild_stash(root: &Path, list: &[StashRef]) -> Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn write_file(path: &Path, data: &[u8], mode: u32) -> Result<()> {
     #[cfg(unix)]
     if mode == 0o120000 {

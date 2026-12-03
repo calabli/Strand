@@ -49,7 +49,7 @@ pub struct Submodule {
 
 /// List the submodules (non-recursive); empty without a .gitmodules file
 pub fn list(dir: &Path) -> Result<Vec<Submodule>> {
-    if !dir.join(".gitmodules").is_file() {
+    if !std::fs::symlink_metadata(dir.join(".gitmodules")).is_ok_and(|m| m.is_file()) {
         return Ok(Vec::new());
     }
     // Names and URLs from .gitmodules
@@ -128,7 +128,13 @@ pub fn update(dir: &Path, paths: &[String], cancel: &Cancel, progress: &dyn Fn(P
             return Err(CoreError::new(ErrorCode::NotFound, format!("没有这个子模块：{p}")));
         }
     }
-    let mut args = vec!["submodule", "update", "--init", "--recursive", "--progress", "--"];
+    let mut args = Vec::new();
+    // On Git 2.30-2.38.0, default `protocol.file.allow` permits local file:// submodule clones (CVE-2022-39253);
+    // enforce `user` unless the user/environment explicitly configured `protocol.file.allow`.
+    if git_cli::run(dir, &["config", "--get", "protocol.file.allow"], None).is_err() {
+        args.extend(["-c", "protocol.file.allow=user"]);
+    }
+    args.extend(["submodule", "update", "--init", "--recursive", "--progress", "--"]);
     args.extend(paths.iter().map(String::as_str));
     crate::remote::run_net(dir, &args, cancel, progress).map(|_| ())
 }

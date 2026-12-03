@@ -24,14 +24,21 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Cancellation token. Set when the frontend calls `task_cancel`; the running git process is ended.
 #[derive(Clone, Default)]
-pub struct Cancel(Arc<AtomicBool>);
+pub struct Cancel {
+    own: Arc<AtomicBool>,
+    extra: Option<Arc<AtomicBool>>,
+}
 
 impl Cancel {
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.own.store(true, Ordering::SeqCst);
     }
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.own.load(Ordering::SeqCst) || self.extra.as_ref().is_some_and(|e| e.load(Ordering::SeqCst))
+    }
+    /// Return a token that reports cancelled when either `self` or `extra` is triggered
+    pub(crate) fn linked(&self, extra: Arc<AtomicBool>) -> Self {
+        Self { own: self.own.clone(), extra: Some(extra) }
     }
 }
 
@@ -187,14 +194,18 @@ pub fn fetch_with(dir: &Path, main_only: bool, cancel: &Cancel, progress: &dyn F
         }
     }
     let refs_changed = ref_list(dir) != refs_before;
-    // Also record which tags the remote has (spec §6.5: unpushed tags are marked); failure doesn't affect the fetch result
-    if let Ok(out) = run_net(dir, &["ls-remote", "--tags", "--refs", &main], cancel, progress) {
-        let tags = out
-            .lines()
-            .filter_map(|l| l.split_once('\t'))
-            .filter_map(|(id, r)| r.strip_prefix("refs/tags/").map(|n| (n.to_string(), id.to_string())))
-            .collect();
-        save_remote_tags(dir, &tags);
+    // Also record which tags the remote has (spec §6.5: unpushed tags are marked); propagate cancel, ignore other failures
+    match run_net(dir, &["ls-remote", "--tags", "--refs", &main], cancel, progress) {
+        Ok(out) => {
+            let tags = out
+                .lines()
+                .filter_map(|l| l.split_once('\t'))
+                .filter_map(|(id, r)| r.strip_prefix("refs/tags/").map(|n| (n.to_string(), id.to_string())))
+                .collect();
+            save_remote_tags(dir, &tags);
+        }
+        Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+        Err(_) => {}
     }
     // When local history rewrote pushed commits, the old remote versions don't count as "new commits to pull" (spec §6.3: behind count shows 0)
     let after = behind_upstream(dir);
@@ -252,7 +263,9 @@ pub fn clone_with(url: &str, dest: &Path, sparse: bool, cancel: &Cancel, progres
     }
     r.map(|_| ()).map_err(|e| {
         let t = detail_text(&e);
-        if e.code == ErrorCode::GitFailed && (t.contains("does not exist") || t.contains("not found") || t.contains("not appear to be a git repository")) {
+        if matches!(e.code, ErrorCode::GitFailed | ErrorCode::Network)
+            && (t.contains("does not exist") || t.contains("not found") || t.contains("not appear to be a git repository"))
+        {
             CoreError::new(ErrorCode::NotFound, "这个地址没有 Git 仓库，或者没有访问权限").with_detail(e.detail.unwrap_or_default())
         } else {
             e
@@ -314,8 +327,10 @@ pub fn pull_with(dir: &Path, mode: PullMode, fetch: bool, cancel: &Cancel, progr
         }
         Err(e) => {
             let files = conflicted_files(dir);
-            if in_progress(dir) && !files.is_empty() {
-                Err(CoreError::new(ErrorCode::Conflicts, format!("拉取时有 {} 个文件冲突", files.len()))
+            // When rerere.autoUpdate is enabled, git stops in Merging/Rebasing state even with 0 unmerged paths remaining
+            if in_progress(dir) {
+                let msg = if files.is_empty() { "拉取遇到冲突（部分已自动处理），请检查后完成".to_string() } else { format!("拉取时有 {} 个文件冲突", files.len()) };
+                Err(CoreError::new(ErrorCode::Conflicts, msg)
                     .with_detail(serde_json::json!({ "files": files, "incoming": incoming, "mode": mode })))
             } else {
                 Err(e)
@@ -382,7 +397,13 @@ pub fn pull_preview(dir: &Path, mode: PullMode) -> Result<PullPreview> {
             let mut cur = theirs.tree().map_err(g)?;
             for id in list.lines() {
                 let c = repo.find_commit(git2::Oid::from_str(id.trim()).map_err(g)?).map_err(g)?;
-                let parent = c.parent(0).and_then(|p| p.tree()).map_err(g)?;
+                let parent = match c.parent(0) {
+                    Ok(p) => p.tree().map_err(g)?,
+                    Err(_) => {
+                        let empty = repo.treebuilder(None).map_err(g)?.write().map_err(g)?;
+                        repo.find_tree(empty).map_err(g)?
+                    }
+                };
                 let mut idx = repo.merge_trees(&parent, &cur, &c.tree().map_err(g)?, None).map_err(g)?;
                 if idx.has_conflicts() {
                     let title = String::from_utf8_lossy(c.summary_bytes().unwrap_or_default()).into_owned();
@@ -425,8 +446,14 @@ fn collect_conflicts(repo: &git2::Repository, idx: &git2::Index, commit: Option<
 fn take_theirs(idx: &mut git2::Index) -> std::result::Result<(), git2::Error> {
     let cs: Vec<git2::IndexConflict> = idx.conflicts()?.flatten().collect();
     for c in cs {
-        let Some(path) = [&c.our, &c.their, &c.ancestor].iter().find_map(|e| e.as_ref()).map(|e| e.path.clone()) else { continue };
-        idx.conflict_remove(std::path::Path::new(&*String::from_utf8_lossy(&path)))?;
+        // Rename conflicts can have distinct paths across our/their/ancestor; remove all conflict entries before adding their version
+        let mut removed: Vec<Vec<u8>> = Vec::new();
+        for e in [&c.our, &c.their, &c.ancestor].into_iter().flatten() {
+            if !removed.contains(&e.path) {
+                let _ = idx.conflict_remove(std::path::Path::new(&*String::from_utf8_lossy(&e.path)));
+                removed.push(e.path.clone());
+            }
+        }
         if let Some(mut t) = c.their {
             t.flags &= !0x3000; // Strip conflict stage markers
             idx.add(&t)?;
@@ -529,18 +556,18 @@ pub fn push(dir: &Path, opts: &PushOptions, cancel: &Cancel, progress: &dyn Fn(P
     if opts.tags {
         // Push only tags not yet pushed; push all when we don't know which the remote has (spec §7.3)
         let names: Vec<String> = if p.tags_unknown { local_tags(dir).into_keys().collect() } else { p.unpushed_tags.clone() };
-        push_tags(dir, &names, cancel, progress)?;
+        push_tags(dir, &p.remote, &names, cancel, progress)?;
     }
     Ok(())
 }
 
 /// Push one tag (spec §6.5, §7.4). Returns `PUSH_REJECTED` (reason `tag_exists`) when the remote already has a same-named tag pointing elsewhere.
 pub fn tag_push(dir: &Path, name: &str, cancel: &Cancel, progress: &dyn Fn(Progress)) -> Result<()> {
-    default_remote(dir)?;
+    let remote = default_remote(dir)?;
     if !local_tags(dir).contains_key(name) {
         return Err(CoreError::new(ErrorCode::NotFound, format!("找不到标签 {name}")));
     }
-    push_tags(dir, &[name.to_string()], cancel, progress)
+    push_tags(dir, &remote, &[name.to_string()], cancel, progress)
 }
 
 /// Delete a branch on a remote (`git push <remote> --delete <branch>`); `name` is the remote branch as shown, e.g. `origin/feature`.
@@ -575,13 +602,12 @@ pub fn remote_tag_delete(dir: &Path, name: &str, cancel: &Cancel, progress: &dyn
     Ok(())
 }
 
-fn push_tags(dir: &Path, names: &[String], cancel: &Cancel, progress: &dyn Fn(Progress)) -> Result<()> {
+fn push_tags(dir: &Path, remote: &str, names: &[String], cancel: &Cancel, progress: &dyn Fn(Progress)) -> Result<()> {
     if names.is_empty() {
         return Ok(());
     }
     let specs: Vec<String> = names.iter().map(|n| format!("refs/tags/{n}:refs/tags/{n}")).collect();
-    let main = default_remote(dir)?;
-    let mut args = vec!["push", "--progress", "--porcelain", &main];
+    let mut args = vec!["push", "--progress", "--porcelain", remote];
     args.extend(specs.iter().map(String::as_str));
     run_net(dir, &args, cancel, progress).map_err(|e| {
         if e.code == ErrorCode::GitFailed && detail_text(&e).contains("already exists") {
@@ -733,7 +759,12 @@ fn classify_net_error(e: CoreError) -> CoreError {
 
 /// Run a network-related git command: read progress, support cancel, time out on no-output duration.
 pub(crate) fn run_net(dir: &Path, args: &[&str], cancel: &Cancel, progress: &dyn Fn(Progress)) -> Result<String> {
-    run_git_net(dir, args, None, &[], cancel, progress)
+    run_git_net(dir, args, None, &[], Some(IDLE_TIMEOUT), cancel, progress)
+}
+
+/// Run a long-running local git command (e.g. `git gc`): supports progress and cancel without a network idle timeout.
+pub(crate) fn run_local_cancellable(dir: &Path, args: &[&str], cancel: &Cancel, progress: &dyn Fn(Progress)) -> Result<String> {
+    run_git_net(dir, args, None, &[], None, cancel, progress)
 }
 
 /// For tests: run `git credential fill` through the same path to check that the user is asked when input is needed (spec §7.5).
@@ -741,10 +772,10 @@ pub(crate) fn run_net(dir: &Path, args: &[&str], cancel: &Cancel, progress: &dyn
 #[doc(hidden)]
 pub fn credential_probe(dir: &Path, url: &str, cancel: &Cancel) -> Result<String> {
     let input = format!("url={url}\n\n");
-    run_git_net(dir, &["credential", "fill"], Some(&input), &[("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null")], cancel, &|_| {})
+    run_git_net(dir, &["credential", "fill"], Some(&input), &[("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null")], Some(IDLE_TIMEOUT), cancel, &|_| {})
 }
 
-fn run_git_net(dir: &Path, args: &[&str], input: Option<&str>, envs: &[(&str, &str)], cancel: &Cancel, progress: &dyn Fn(Progress)) -> Result<String> {
+fn run_git_net(dir: &Path, args: &[&str], input: Option<&str>, envs: &[(&str, &str)], idle_timeout: Option<Duration>, cancel: &Cancel, progress: &dyn Fn(Progress)) -> Result<String> {
     let mut cmd = Command::new("git");
     cmd.args(args)
         .current_dir(dir)
@@ -810,17 +841,18 @@ fn run_git_net(dir: &Path, args: &[&str], input: Option<&str>, envs: &[(&str, &s
             lines.lock().unwrap().push(line);
         }
         if cancel.is_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
-            timer.done(args, "", &(lines.lock().unwrap().join("\n") + "\n（已取消）"), false);
+            kill_tree(&mut child);
+            timer.done(args, "", &(lines.lock().unwrap_or_else(|e| e.into_inner()).join("\n") + "\n（已取消）"), false);
             return Err(CoreError::new(ErrorCode::Cancelled, "已取消"));
         }
         // Waiting for the user's password doesn't count toward the timeout
         let asking = ask.as_ref().is_some_and(|a| a.waiting.load(Ordering::SeqCst));
-        if !asking && last.lock().unwrap().elapsed() > IDLE_TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
-            timer.done(args, "", &(lines.lock().unwrap().join("\n") + "\n（超过 60 秒没有响应，已停止）"), false);
+        if let Some(limit) = idle_timeout
+            && !asking
+            && last.lock().unwrap_or_else(|e| e.into_inner()).elapsed() > limit
+        {
+            kill_tree(&mut child);
+            timer.done(args, "", &(lines.lock().unwrap_or_else(|e| e.into_inner()).join("\n") + "\n（超过 60 秒没有响应，已停止）"), false);
             return Err(CoreError::new(ErrorCode::Network, "远程仓库超过 60 秒没有响应，已停止"));
         }
         match child.try_wait() {
@@ -831,10 +863,10 @@ fn run_git_net(dir: &Path, args: &[&str], input: Option<&str>, envs: &[(&str, &s
     };
     let _ = reader.join();
     for line in rx.try_iter() {
-        lines.lock().unwrap().push(line);
+        lines.lock().unwrap_or_else(|e| e.into_inner()).push(line);
     }
     let stdout = out_reader.join().unwrap_or_default();
-    timer.done(args, &stdout, &lines.lock().unwrap().join("\n"), status.success());
+    timer.done(args, &stdout, &lines.lock().unwrap_or_else(|e| e.into_inner()).join("\n"), status.success());
     if status.success() {
         return Ok(stdout);
     }
@@ -842,7 +874,9 @@ fn run_git_net(dir: &Path, args: &[&str], input: Option<&str>, envs: &[(&str, &s
     if ask.as_ref().is_some_and(|a| a.refused.load(Ordering::SeqCst)) {
         return Err(CoreError::new(ErrorCode::Cancelled, "已取消"));
     }
-    let stderr = lines.lock().unwrap().join("\n");
+    let stderr = crate::console::mask(&lines.lock().unwrap_or_else(|e| e.into_inner()).join("\n"));
+    let stdout = crate::console::mask(&stdout);
+    let masked_args: Vec<String> = args.iter().map(|a| crate::console::mask(a)).collect();
     let first = stderr
         .lines()
         .find(|l| l.starts_with("fatal:") || l.starts_with("error:") || l.contains("rejected"))
@@ -850,10 +884,26 @@ fn run_git_net(dir: &Path, args: &[&str], input: Option<&str>, envs: &[(&str, &s
         .unwrap_or("git 命令失败")
         .to_string();
     Err(classify_net_error(CoreError::new(ErrorCode::GitFailed, first).with_detail(serde_json::json!({
-        "args": args,
+        "args": masked_args,
         "stderr": stderr,
         "stdout": stdout,
     }))))
+}
+
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("pkill").args(["-TERM", "-P", &child.id().to_string()]).status();
+    }
+    #[cfg(windows)]
+    {
+        let mut c = Command::new("taskkill");
+        c.args(["/T", "/F", "/PID", &child.id().to_string()]);
+        git_cli::hide_console(&mut c);
+        let _ = c.status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn parse_progress(line: &str) -> Progress {
@@ -936,8 +986,8 @@ fn ahead_upstream(dir: &Path) -> u32 {
 }
 
 fn conflicted_files(dir: &Path) -> Vec<String> {
-    git_cli::run(dir, &["diff", "--name-only", "--diff-filter=U"], None)
-        .map(|s| s.lines().map(str::to_string).collect())
+    git_cli::run(dir, &["-c", "core.quotepath=false", "diff", "--name-only", "-z", "--diff-filter=U"], None)
+        .map(|s| s.split('\0').filter(|l| !l.is_empty()).map(str::to_string).collect())
         .unwrap_or_default()
 }
 

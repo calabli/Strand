@@ -176,7 +176,9 @@ impl Session {
             return Err(CoreError::new(ErrorCode::StateDiverged, "文件在别处被改过了，重新打开再编辑"));
         }
         let out = if expected.contains("\r\n") && !text.contains("\r\n") { text.replace('\n', "\r\n") } else { text.to_string() };
-        std::fs::write(&full, out).map_err(|e| CoreError::git("写入文件失败", e))
+        std::fs::write(&full, out).map_err(|e| CoreError::git("写入文件失败", e))?;
+        self.invalidate_status_cache();
+        Ok(())
     }
 
     /// A file's content at a revision (or in the worktree); None when the file doesn't exist
@@ -204,7 +206,7 @@ pub fn history_at(dir: &std::path::Path, path: &str) -> Result<FileHistory> {
     let max = format!("--max-count={}", MAX_VERSIONS + 1);
     let out = git_cli::run(
         dir,
-        &["log", "--follow", "-M", &max, "--format=%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s", "--raw", "--numstat", "-z", "HEAD", "--", path],
+        &["log", "--follow", "-M", "-m", &max, "--format=%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s", "--raw", "--numstat", "-z", "HEAD", "--", path],
         None,
     )
     .or_else(|e| {
@@ -212,6 +214,15 @@ pub fn history_at(dir: &std::path::Path, path: &str) -> Result<FileHistory> {
         if git2::Repository::open(dir).is_ok_and(|r| r.head().is_err()) { Ok(String::new()) } else { Err(e) }
     })?;
     let mut versions = parse_history(&out);
+    // Ensure merge commits or records with missing raw tokens still carry a valid path
+    let mut cur = path.to_string();
+    for v in &mut versions {
+        if v.path.is_empty() {
+            v.path = cur.clone();
+        } else {
+            cur = v.old_path.clone().unwrap_or_else(|| v.path.clone());
+        }
+    }
     let truncated = versions.len() > MAX_VERSIONS;
     versions.truncate(MAX_VERSIONS);
     Ok(FileHistory { versions, truncated })
@@ -219,11 +230,15 @@ pub fn history_at(dir: &std::path::Path, path: &str) -> Result<FileHistory> {
 
 /// Parse the output of `git log --format=%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s --raw --numstat -z`
 pub fn parse_history(out: &str) -> Vec<FileVersion> {
-    let mut list = Vec::new();
+    let mut list: Vec<FileVersion> = Vec::new();
     for rec in out.split('\x1e').filter(|r| !r.trim().is_empty()) {
         let (head, rest) = rec.split_once('\0').unwrap_or((rec, ""));
         let f: Vec<&str> = head.split('\x1f').collect();
         if f.len() < 6 {
+            continue;
+        }
+        // With `-m`, merge commits emit one record per parent; keep only the first parent's entry
+        if list.last().is_some_and(|prev| prev.commit.id == f[0]) {
             continue;
         }
         let parents: Vec<String> = f[1].split_whitespace().map(str::to_string).collect();
@@ -288,12 +303,24 @@ pub fn parse_history(out: &str) -> Vec<FileVersion> {
     list
 }
 
-/// A relative path in the worktree: not empty, not absolute, no `..`, and not inside .git
+fn is_git_component(c: std::path::Component<'_>) -> bool {
+    let s = c.as_os_str().to_string_lossy();
+    let base = if cfg!(windows) { s.split(':').next().unwrap_or(&s).trim_end_matches(['.', ' ']) } else { s.as_ref() };
+    base.eq_ignore_ascii_case(".git")
+}
+
+/// A relative path in the worktree: not empty, not absolute, no `..`, and not inside any `.git` directory
 pub(crate) fn check_rel_path(path: &str) -> Result<()> {
     let rel = std::path::Path::new(path);
+    let win_bad = cfg!(windows)
+        && rel.components().any(|c| {
+            let s = c.as_os_str().to_string_lossy();
+            s.contains(':') || s.ends_with(['.', ' '])
+        });
     let bad = path.is_empty()
-        || rel.components().any(|c| !matches!(c, std::path::Component::Normal(_)))
-        || rel.components().next().is_some_and(|c| c.as_os_str().eq_ignore_ascii_case(".git"));
+        || path.contains('\0')
+        || win_bad
+        || rel.components().any(|c| !matches!(c, std::path::Component::Normal(_)) || is_git_component(c));
     if bad {
         return Err(CoreError::new(ErrorCode::InvalidName, format!("不能保存这个路径：{path}")));
     }
@@ -311,7 +338,7 @@ pub(crate) fn inside_worktree(root: &std::path::Path, path: &str) -> Result<std:
     let parent = root.join(rel.parent().unwrap_or(std::path::Path::new("")));
     let parent = parent.canonicalize().map_err(|_| CoreError::new(ErrorCode::NotFound, format!("工作区里没有这个文件：{path}")))?;
     let inside = parent.strip_prefix(&root).map_err(|_| outside())?;
-    if inside.components().next().is_some_and(|c| c.as_os_str().eq_ignore_ascii_case(".git")) {
+    if inside.components().any(is_git_component) {
         return Err(outside());
     }
     Ok(parent.join(rel.file_name().ok_or_else(outside)?))
@@ -331,7 +358,7 @@ pub(crate) fn inside_worktree_existing(root: &std::path::Path, path: &str) -> Re
     let outside = || CoreError::new(ErrorCode::InvalidName, format!("这个路径经过符号链接指到了仓库外面：{path}"));
     let root = root.canonicalize().map_err(|e| CoreError::git("找不到仓库文件夹", e))?;
     let inside = full.strip_prefix(&root).map_err(|_| outside())?;
-    if inside.components().next().is_some_and(|c| c.as_os_str().eq_ignore_ascii_case(".git")) {
+    if inside.components().any(is_git_component) {
         return Err(outside());
     }
     Ok(Some(full))
@@ -394,11 +421,11 @@ impl Session {
 /// "open with default application" reveals these in the file manager instead of opening them
 pub fn runs_when_opened(path: &str) -> bool {
     const EXT: &[&str] = &[
-        "app", "command", "tool", "terminal", "workflow", "pkg", "mpkg", "scpt", "applescript", // macOS
-        "exe", "bat", "cmd", "com", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msi", "msc", "lnk", "scr", "hta", "reg", "cpl", // Windows
+        "app", "command", "tool", "terminal", "workflow", "pkg", "mpkg", "dmg", "scpt", "applescript", "inetloc", "webloc", // macOS
+        "exe", "bat", "cmd", "com", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msi", "msix", "msc", "lnk", "pif", "url", "scf", "scr", "hta", "reg", "cpl", "chm", // Windows
         "sh", "bash", "zsh", "desktop", "jar",
     ];
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).trim_end_matches(['.', ' ']);
     name.rsplit_once('.').is_some_and(|(_, ext)| EXT.iter().any(|e| ext.eq_ignore_ascii_case(e)))
 }
 
@@ -435,6 +462,15 @@ mod tests {
         assert!(inside_worktree_existing(&repo, "missing.txt").unwrap().is_none());
         assert!(inside_worktree_existing(&repo, "../secret.txt").is_err());
         assert!(inside_worktree_existing(&repo, ".git/config").is_err());
+        assert!(check_rel_path("sub/.git/config").is_err());
+        assert!(check_rel_path("sub/.GIT/hooks/pre-commit").is_err());
+        #[cfg(windows)]
+        {
+            assert!(check_rel_path(".git::$DATA").is_err());
+            assert!(check_rel_path(".git./config").is_err());
+            assert!(check_rel_path("a.txt ").is_err());
+        }
+        assert!(runs_when_opened("evil.dmg") && runs_when_opened("link.url") && runs_when_opened("old.pif") && runs_when_opened("short.lnk") && runs_when_opened("run.bat."));
 
         #[cfg(unix)]
         {

@@ -269,7 +269,7 @@ impl Session {
         if paths.is_empty() {
             return Err(CoreError::new(ErrorCode::NothingSelected, "至少勾选一个文件"));
         }
-        let status = self.status()?;
+        let status = crate::worktree::status_at(self.path(), None)?;
         let mut files: Vec<ShelfFile> = status
             .changes
             .iter()
@@ -428,7 +428,7 @@ impl Session {
     /// Before pulling, shelve changes to tracked worktree files ("auto-shelve before pull") and record the entry id.
     /// Does nothing and returns `None` when there are no changes. Untracked files are left alone.
     pub fn pull_shelve(&self) -> Result<Option<ShelfEntry>> {
-        let st = self.status()?;
+        let st = crate::worktree::status_at(self.path(), None)?;
         if st.changes.is_empty() {
             return Ok(None);
         }
@@ -633,13 +633,19 @@ impl Session {
 
     /// All restore conflicts are resolved: delete the entry (for restore-and-delete) and return to normal
     pub(crate) fn unstash_finish(&self) -> Result<()> {
-        if let Some(u) = self.unstash()
-            && u.drop
-        {
-            match u.source {
-                UnstashSource::Stash => self.drop_stash_id(&u.id)?,
-                UnstashSource::Shelf => self.shelf_mark_deleted(u.id.parse().unwrap_or(0))?,
-                UnstashSource::Patch => {}
+        if let Some(u) = self.unstash() {
+            if u.source == UnstashSource::Shelf
+                && let Ok(id) = u.id.parse::<u64>()
+                && let Ok(entry) = self.shelf_entry(id)
+            {
+                self.unstage_restored_untracked(&entry, None);
+            }
+            if u.drop {
+                match u.source {
+                    UnstashSource::Stash => self.drop_stash_id(&u.id)?,
+                    UnstashSource::Shelf => self.shelf_mark_deleted(u.id.parse().unwrap_or(0))?,
+                    UnstashSource::Patch => {}
+                }
             }
         }
         let _ = std::fs::remove_file(self.unstash_file()?);

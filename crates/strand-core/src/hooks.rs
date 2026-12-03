@@ -88,17 +88,36 @@ pub fn hooks_dir(dir: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(out.trim()))
 }
 
+/// Cap hook script reads to prevent OOM on unexpectedly large files
+const MAX_HOOK_BYTES: u64 = 1 << 20;
+
+fn is_regular_file(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
+}
+
+fn read_regular_string(p: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(p)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let f = std::fs::File::open(p)?;
+    let mut b = Vec::new();
+    f.take(MAX_HOOK_BYTES).read_to_end(&mut b)?;
+    Ok(String::from_utf8_lossy(&b).into_owned())
+}
+
 fn state_of(d: &Path, name: &str) -> (HookState, Option<PathBuf>) {
     let active = d.join(name);
-    if active.is_file() {
+    if is_regular_file(&active) {
         return (HookState::Active, Some(active));
     }
     let off = d.join(format!("{name}.disabled"));
-    if off.is_file() {
+    if is_regular_file(&off) {
         return (HookState::Disabled, Some(off));
     }
     let sample = d.join(format!("{name}.sample"));
-    if sample.is_file() {
+    if is_regular_file(&sample) {
         return (HookState::Sample, Some(sample));
     }
     (HookState::Missing, None)
@@ -107,7 +126,7 @@ fn state_of(d: &Path, name: &str) -> (HookState, Option<PathBuf>) {
 #[cfg(unix)]
 fn is_executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 #[cfg(not(unix))]
 fn is_executable(_p: &Path) -> bool {
@@ -117,8 +136,12 @@ fn is_executable(_p: &Path) -> bool {
 #[cfg(unix)]
 fn make_executable(p: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let mut perm = std::fs::metadata(p).map_err(|e| CoreError::git("读取钩子文件失败", e))?.permissions();
-    perm.set_mode(perm.mode() | 0o755);
+    let meta = std::fs::symlink_metadata(p).map_err(|e| CoreError::git("读取钩子文件失败", e))?;
+    if !meta.is_file() {
+        return Err(CoreError::new(ErrorCode::InvalidName, "钩子文件不能是符号链接"));
+    }
+    let mut perm = meta.permissions();
+    perm.set_mode(perm.mode() | 0o100);
     std::fs::set_permissions(p, perm).map_err(|e| CoreError::git("设置钩子可执行失败", e))
 }
 #[cfg(not(unix))]
@@ -133,7 +156,7 @@ pub fn list(dir: &Path) -> Result<Hooks> {
     let mut texts = String::new();
     for (name, desc) in HOOKS {
         let (state, file) = state_of(&d, name);
-        let first = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok());
+        let first = file.as_ref().and_then(|f| read_regular_string(f).ok());
         if state == HookState::Active {
             texts.push_str(first.as_deref().unwrap_or(""));
         }
@@ -171,7 +194,7 @@ pub fn read(dir: &Path, name: &str) -> Result<String> {
     check_name(name)?;
     let (_, file) = state_of(&hooks_dir(dir)?, name);
     match file {
-        Some(f) => std::fs::read_to_string(&f).map_err(|e| CoreError::git("读取钩子失败", e)),
+        Some(f) => read_regular_string(&f).map_err(|e| CoreError::git("读取钩子失败", e)),
         None => Ok(String::new()),
     }
 }
@@ -183,6 +206,11 @@ pub fn write(dir: &Path, name: &str, text: &str) -> Result<()> {
     std::fs::create_dir_all(&d).map_err(|e| CoreError::git("创建钩子目录失败", e))?;
     let (state, _) = state_of(&d, name);
     let target = if state == HookState::Disabled { d.join(format!("{name}.disabled")) } else { d.join(name) };
+    if let Ok(meta) = std::fs::symlink_metadata(&target)
+        && !meta.is_file()
+    {
+        return Err(CoreError::new(ErrorCode::InvalidName, "钩子文件不能是符号链接"));
+    }
     // Scripts run by sh need LF line endings even when written on Windows
     let body = text.replace("\r\n", "\n");
     std::fs::write(&target, body).map_err(|e| CoreError::git("保存钩子失败", e))?;
@@ -198,22 +226,28 @@ pub fn set_enabled(dir: &Path, name: &str, on: bool) -> Result<()> {
     let sample = d.join(format!("{name}.sample"));
     let fail = |e| CoreError::git("修改钩子失败", e);
     if on {
-        if active.is_file() {
+        if is_regular_file(&active) {
             return make_executable(&active);
         }
-        if off.is_file() {
+        if std::fs::symlink_metadata(&active).is_ok() {
+            return Err(CoreError::new(ErrorCode::InvalidName, "钩子文件不能是符号链接"));
+        }
+        if is_regular_file(&off) {
             std::fs::rename(&off, &active).map_err(fail)?;
-        } else if sample.is_file() {
+        } else if is_regular_file(&sample) {
             std::fs::copy(&sample, &active).map_err(fail)?;
         } else {
             return Err(CoreError::new(ErrorCode::NotFound, format!("还没有 {name} 钩子，先写好内容再保存")));
         }
         make_executable(&active)
     } else {
-        if !active.is_file() {
+        if !is_regular_file(&active) {
             return Ok(());
         }
-        if off.exists() {
+        if let Ok(meta) = std::fs::symlink_metadata(&off) {
+            if !meta.is_file() {
+                return Err(CoreError::new(ErrorCode::InvalidName, "钩子文件不能是符号链接"));
+            }
             std::fs::remove_file(&off).map_err(fail)?;
         }
         std::fs::rename(&active, &off).map_err(fail)

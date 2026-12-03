@@ -153,7 +153,8 @@ impl Session {
         let repo = self.git2()?;
         let dir = repo.path().join("strand");
         std::fs::create_dir_all(&dir).map_err(|e| CoreError::git("准备提交失败", e))?;
-        let tmp = dir.join("commit-index");
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tmp = dir.join(format!("commit-index-{}-{}", std::process::id(), TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         let _ = std::fs::remove_file(&tmp);
         let r = self.build_partial_index(&repo, &tmp, selection).and_then(|paths| {
             let idx = tmp.to_string_lossy().to_string();
@@ -214,6 +215,10 @@ impl Session {
         }
         for f in selection.files.iter().filter(|f| !f.whole) {
             let content = self.partial_content(repo, &f.path, &f.lines)?;
+            // Pipe through `git hash-object -w --stdin --path` so core.autocrlf and .gitattributes clean filters run identically to `git add`
+            let path_arg = format!("--path={}", f.path);
+            let oid_str = git_cli::run_bytes(self.path(), &["hash-object", "-w", "--stdin", &path_arg], Some(&content), &[])?;
+            let id = git2::Oid::from_str(oid_str.trim()).map_err(err)?;
             let mode = idx.get_path(std::path::Path::new(&f.path), 0).map(|e| e.mode).unwrap_or(0o100644);
             let entry = git2::IndexEntry {
                 ctime: git2::IndexTime::new(0, 0),
@@ -224,12 +229,12 @@ impl Session {
                 uid: 0,
                 gid: 0,
                 file_size: 0,
-                id: git2::Oid::ZERO_SHA1,
+                id,
                 flags: (f.path.len().min(0xfff)) as u16,
                 flags_extended: 0,
                 path: f.path.as_bytes().to_vec(),
             };
-            idx.add_frombuffer(&entry, &content).map_err(err)?;
+            idx.add(&entry).map_err(err)?;
             paths.push(f.path.clone());
         }
         if paths.is_empty() {
@@ -262,7 +267,19 @@ impl Session {
             .and_then(|e| repo.find_blob(e.id()).ok())
             .map(|b| b.content().to_vec())
             .ok_or_else(|| CoreError::new(ErrorCode::InvalidRange, format!("{path} 不是已修改的文件，只能整个文件提交")))?;
-        let new = std::fs::read(self.path().join(path)).map_err(|e| CoreError::git("读取文件失败", e))?;
+        let needs_new = diff.hunks.iter().enumerate().any(|(h, hk)| {
+            hk.lines.iter().enumerate().any(|(l, x)| x.kind == crate::model::LineKind::Add && changed(h, l))
+        });
+        let new = if needs_new {
+            let full = crate::file_history::inside_worktree(self.path(), path)?;
+            let meta = std::fs::symlink_metadata(&full).map_err(|e| CoreError::git("读取文件失败", e))?;
+            if !meta.is_file() {
+                return Err(CoreError::new(ErrorCode::InvalidRange, format!("{path} 不是普通文件，只能整个文件提交")));
+            }
+            std::fs::read(&full).map_err(|e| CoreError::git("读取文件失败", e))?
+        } else {
+            Vec::new()
+        };
         let old_lines: Vec<&[u8]> = old.split_inclusive(|&b| b == b'\n').collect();
         let new_lines: Vec<&[u8]> = new.split_inclusive(|&b| b == b'\n').collect();
         let stale = || CoreError::new(ErrorCode::InvalidRange, format!("{path} 已经变了，请重新勾选要提交的行"));
@@ -270,7 +287,7 @@ impl Session {
         let mut next = 1usize; // Next HEAD line to copy
         let copy_to = |out: &mut Vec<u8>, next: &mut usize, upto: usize| -> Result<()> {
             while *next < upto {
-                out.extend_from_slice(old_lines.get(*next - 1).ok_or_else(stale)?);
+                out.extend_from_slice(old_lines.get((*next).checked_sub(1).ok_or_else(stale)?).ok_or_else(stale)?);
                 *next += 1;
             }
             Ok(())
@@ -286,20 +303,21 @@ impl Session {
                         let o = line.old_no.ok_or_else(stale)? as usize;
                         copy_to(&mut out, &mut next, o)?;
                         if !changed(h, l) {
-                            out.extend_from_slice(old_lines.get(o - 1).ok_or_else(stale)?);
+                            out.extend_from_slice(old_lines.get(o.checked_sub(1).ok_or_else(stale)?).ok_or_else(stale)?);
                         }
                         next = o + 1;
                     }
                     crate::model::LineKind::Add => {
                         if changed(h, l) {
                             let n = line.new_no.ok_or_else(stale)? as usize;
-                            let mut bytes = new_lines.get(n - 1).ok_or_else(stale)?.to_vec();
+                            let mut bytes = new_lines.get(n.checked_sub(1).ok_or_else(stale)?).ok_or_else(stale)?.to_vec();
+                            let nl: &[u8] = if old.windows(2).any(|w| w == b"\r\n") { b"\r\n" } else { b"\n" };
                             // When an added line follows an old line without a trailing newline, add the newline
                             if out.last().is_some_and(|&b| b != b'\n') {
-                                out.push(b'\n');
+                                out.extend_from_slice(nl);
                             }
                             if !bytes.ends_with(b"\n") && next <= old_lines.len() {
-                                bytes.push(b'\n');
+                                bytes.extend_from_slice(nl);
                             }
                             out.extend_from_slice(&bytes);
                         }
@@ -405,21 +423,33 @@ impl Session {
 
     /// Untracked file: move to the system Trash (not deleted directly)
     pub fn untracked_delete(&self, path: &str) -> Result<()> {
-        let full = self.path().join(path);
-        if !full.starts_with(self.path()) || path.contains("..") {
+        let full = crate::file_history::inside_worktree(self.path(), path)?;
+        let root = self.path().canonicalize().map_err(|e| CoreError::git("找不到仓库文件夹", e))?;
+        if full == root {
             return Err(CoreError::new(ErrorCode::InvalidRange, "路径不对"));
         }
-        trash::delete(&full).map_err(|e| CoreError::git("移到废纸篓失败", e))
+        let fresh = status_at(self.path(), None)?;
+        let norm = path.replace('\\', "/");
+        if !fresh.untracked.iter().any(|u| u == &norm) {
+            return Err(CoreError::new(ErrorCode::InvalidRange, "只能把未跟踪文件移到废纸篓"));
+        }
+        trash::delete(&full).map_err(|e| CoreError::git("移到废纸篓失败", e))?;
+        self.invalidate_status_cache();
+        Ok(())
     }
 
     /// Move every untracked (and not ignored) file to the trash at once; returns their paths
     pub fn untracked_delete_all(&self) -> Result<Vec<String>> {
-        let untracked = self.status()?.untracked;
+        let untracked = status_at(self.path(), None)?.untracked;
         if untracked.is_empty() {
             return Ok(untracked);
         }
-        let full: Vec<std::path::PathBuf> = untracked.iter().map(|p| self.path().join(p)).collect();
+        let full: Vec<std::path::PathBuf> = untracked
+            .iter()
+            .map(|p| crate::file_history::inside_worktree(self.path(), p))
+            .collect::<Result<_>>()?;
         trash::delete_all(&full).map_err(|e| CoreError::git("移到废纸篓失败", e))?;
+        self.invalidate_status_cache();
         Ok(untracked)
     }
 }
@@ -491,7 +521,11 @@ fn parse_porcelain_v2(out: &str) -> (Vec<String>, Vec<String>) {
                 changed.push(p.to_string());
             }
         }
-        b'?' => untracked.push(e[2..].to_string()),
+        b'?' => {
+            if let Some(p) = e.strip_prefix("? ") {
+                untracked.push(p.to_string());
+            }
+        }
         _ => {}
     }
     }

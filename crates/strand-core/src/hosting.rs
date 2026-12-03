@@ -60,25 +60,52 @@ pub struct Checks {
     pub pending: u32,
 }
 
+fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn valid_repo_path(path: &str) -> bool {
+    let mut segs = 0usize;
+    for seg in path.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.bytes().any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'?' | b'#' | b'%' | b'\\'))
+        {
+            return false;
+        }
+        segs += 1;
+    }
+    segs >= 2
+}
+
 /// Split a remote URL (https, ssh or scp form) into host and path; `None` when it isn't one
 pub fn parse_remote(remote: &str) -> Option<(String, String)> {
     let u = remote.trim();
-    let (host, path) = if let Some(rest) = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://")) {
-        let rest = rest.rsplit_once('@').map(|(_, r)| r).unwrap_or(rest);
+    if u.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return None;
+    }
+    let (auth, path) = if let Some(rest) = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://")) {
         rest.split_once('/')?
     } else if let Some(rest) = u.strip_prefix("ssh://") {
-        let rest = rest.split_once('@').map(|(_, r)| r).unwrap_or(rest);
-        let (hp, path) = rest.split_once('/')?;
-        (hp.split(':').next()?, path)
+        rest.split_once('/')?
     } else if !u.contains("://") && u.contains(':') {
-        let rest = u.split_once('@').map(|(_, r)| r).unwrap_or(u);
-        rest.split_once(':')?
+        u.split_once(':')?
     } else {
         return None;
     };
-    let host = host.split(':').next()?.to_lowercase();
+    let host_port = auth.rsplit_once('@').map(|(_, r)| r).unwrap_or(auth);
+    let host = host_port.split(':').next()?.to_lowercase();
     let path = path.trim_matches('/').trim_end_matches(".git").to_string();
-    if host.is_empty() || path.is_empty() || !path.contains('/') {
+    if !valid_host(&host) || !valid_repo_path(&path) {
         return None;
     }
     Some((host, path))
@@ -101,8 +128,20 @@ pub fn hosting_of(remote: &str) -> Option<Hosting> {
 pub fn hosting_at(dir: &Path) -> Option<Hosting> {
     let remotes = crate::remote::remotes(dir);
     let name = if remotes.iter().any(|r| r == "origin") { "origin".to_string() } else { remotes.first()?.clone() };
-    let url = crate::git_cli::run(dir, &["remote", "get-url", &name], None).ok()?;
+    let url = crate::git_cli::run(dir, &["remote", "get-url", "--", &name], None).ok()?;
     hosting_of(url.trim())
+}
+
+fn percent_encode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 impl Hosting {
@@ -114,7 +153,7 @@ impl Hosting {
         }
     }
     fn project(&self) -> String {
-        self.path.replace('/', "%2F")
+        percent_encode_component(&self.path)
     }
     /// The user name stored with a token entered in Strand (any name works with tokens over HTTPS)
     fn token_user(&self) -> &'static str {
@@ -145,12 +184,18 @@ fn credential(dir: &Path, op: &str, input: &str) -> Option<String> {
 
 /// The token Git has for this host (via the user's credential helper), if any
 pub fn token(dir: &Path, h: &Hosting) -> Option<String> {
+    if !valid_host(&h.host) {
+        return None;
+    }
     let out = credential(dir, "fill", &format!("protocol=https\nhost={}\n\n", h.host))?;
     out.lines().find_map(|l| l.strip_prefix("password=")).map(str::to_string).filter(|t| !t.is_empty())
 }
 
 /// Hand a token to the user's credential helper, so Git (and Strand next time) can use it
 pub fn save_token(dir: &Path, h: &Hosting, token: &str) -> Result<()> {
+    if !valid_host(&h.host) {
+        return Err(CoreError::new(ErrorCode::InvalidName, "主机名不对"));
+    }
     let token = token.trim();
     if token.is_empty() || token.contains(['\n', '\r']) {
         return Err(CoreError::new(ErrorCode::InvalidName, "令牌不对"));
@@ -222,24 +267,39 @@ fn unix(s: Option<&str>) -> i64 {
     let mp = (m + 9) % 12;
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
+    let days = era.saturating_mul(146097).saturating_add(doe).saturating_sub(719468);
     let mut offset_secs: i64 = 0;
     if let Some(t_pos) = s.find(['T', 't', ' ']) {
         let time_part = &s[t_pos + 1..];
         if let Some(sign_pos) = time_part.rfind(['+', '-']) {
             let sign: i64 = if time_part.as_bytes()[sign_pos] == b'-' { -1 } else { 1 };
             let tz = time_part[sign_pos + 1..].trim();
-            let (hh, mm): (i64, i64) = if let Some((h, m)) = tz.split_once(':') {
-                (h.parse().unwrap_or(0), m.parse().unwrap_or(0))
-            } else if tz.len() >= 4 {
-                (tz[..2].parse().unwrap_or(0), tz[2..4].parse().unwrap_or(0))
+            let parsed = if let Some((h, m)) = tz.split_once(':') {
+                h.parse::<i64>().ok().zip(m.parse::<i64>().ok())
+            } else if tz.is_ascii() && tz.len() == 4 {
+                tz[..2].parse::<i64>().ok().zip(tz[2..4].parse::<i64>().ok())
+            } else if tz.is_ascii() && tz.len() == 2 {
+                tz.parse::<i64>().ok().map(|h| (h, 0))
             } else {
-                (tz.parse().unwrap_or(0), 0)
+                None
             };
-            offset_secs = sign * (hh * 3600 + mm * 60);
+            if let Some((hh, mm)) = parsed
+                && (0..=23).contains(&hh)
+                && (0..=59).contains(&mm)
+            {
+                offset_secs = sign.saturating_mul(hh.saturating_mul(3600).saturating_add(mm.saturating_mul(60)));
+            }
         }
     }
-    days * 86400 + d[3] * 3600 + d[4] * 60 + d[5] - offset_secs
+    days.saturating_mul(86400)
+        .saturating_add(d[3].saturating_mul(3600))
+        .saturating_add(d[4].saturating_mul(60))
+        .saturating_add(d[5])
+        .saturating_sub(offset_secs)
+}
+
+fn safe_web_url(url: &str) -> String {
+    if url.starts_with("https://") || url.starts_with("http://") { url.to_string() } else { String::new() }
 }
 
 fn str_at<'a>(v: &'a Value, path: &[&str]) -> &'a str {
@@ -256,7 +316,7 @@ pub fn parse_github(v: &Value) -> PullRequest {
         head_sha: str_at(v, &["head", "sha"]).into(),
         base: str_at(v, &["base", "ref"]).into(),
         draft: v.get("draft").and_then(Value::as_bool).unwrap_or(false),
-        url: str_at(v, &["html_url"]).into(),
+        url: safe_web_url(str_at(v, &["html_url"])),
         updated: unix(v.get("updated_at").and_then(Value::as_str)),
     }
 }
@@ -271,7 +331,7 @@ pub fn parse_gitlab(v: &Value) -> PullRequest {
         head_sha: str_at(v, &["sha"]).into(),
         base: str_at(v, &["target_branch"]).into(),
         draft: v.get("draft").and_then(Value::as_bool).or_else(|| v.get("work_in_progress").and_then(Value::as_bool)).unwrap_or(false),
-        url: str_at(v, &["web_url"]).into(),
+        url: safe_web_url(str_at(v, &["web_url"])),
         updated: unix(v.get("updated_at").and_then(Value::as_str)),
     }
 }
@@ -313,9 +373,15 @@ pub fn checks_from_gitlab(status: &str) -> Checks {
 
 /// The CI checks of a request's latest commit
 pub fn checks(dir: &Path, h: &Hosting, number: u64, head_sha: &str) -> Result<Checks> {
+    if !valid_host(&h.host) || !valid_repo_path(&h.path) {
+        return Err(CoreError::new(ErrorCode::InvalidName, "远程地址不对"));
+    }
     let token = need_token(dir, h)?;
     match h.kind {
         HostKind::Github => {
+            if !(40..=64).contains(&head_sha.len()) || !head_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(CoreError::new(ErrorCode::InvalidRange, "提交哈希不对"));
+            }
             let v = call(h, &token, "GET", &format!("{}/repos/{}/commits/{}/check-runs?per_page=100", h.api(), h.path, head_sha), None)?;
             Ok(checks_from_github(&v))
         }
@@ -376,6 +442,12 @@ mod tests {
         assert_eq!(l.web_url, "https://gitlab.example.com/group/sub/proj");
         assert!(hosting_of("https://bitbucket.org/a/b.git").is_none());
         assert!(hosting_of("/local/path").is_none());
+        // Reject spoofed hosts, @ in path, control characters, and traversal/query segments
+        assert!(hosting_of("https://evil.com/path@github.com/org/repo").is_none());
+        assert!(hosting_of("https://github.com/org/repo?x=1").is_none());
+        assert!(hosting_of("https://github.com/org/../repo").is_none());
+        assert!(hosting_of("https://github.com\nevil/org/repo").is_none());
+        assert!(hosting_of("git@github.com:org/repo#frag").is_none());
     }
 
     #[test]
@@ -385,6 +457,19 @@ mod tests {
         let p = parse_github(&gh);
         assert_eq!((p.number, p.author.as_str(), p.head.as_str(), p.base.as_str(), p.draft), (12, "linxia", "feature/search", "main", true));
         assert_eq!(p.updated, 1_794_645_000);
+        // Unsafe URL schemes are dropped
+        let bad_url = serde_json::json!({ "number": 1, "title": "x", "html_url": "javascript:alert(1)" });
+        assert_eq!(parse_github(&bad_url).url, "");
+        let bad_gl = serde_json::json!({ "iid": 1, "title": "x", "web_url": "file:///etc/passwd" });
+        assert_eq!(parse_gitlab(&bad_gl).url, "");
+        // Non-ASCII or overflowing timezone strings must not panic (fall back to zero offset)
+        assert_eq!(unix(Some("2026-11-14T08:30:00+测试")), 1_794_645_000);
+        assert_eq!(unix(Some("2026-11-14T08:30:00+9999999999999999999999")), 1_794_645_000);
+        // Invalid head_sha is rejected before any network call
+        let g = hosting_of("https://github.com/a/b.git").unwrap();
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(checks(d.path(), &g, 1, "../pulls").unwrap_err().code, ErrorCode::InvalidRange);
+        assert_eq!(checks(d.path(), &g, 1, "not-a-sha").unwrap_err().code, ErrorCode::InvalidRange);
         let gl = serde_json::json!({ "iid": 7, "title": "Draft: 修复", "author": { "username": "zhou" }, "source_branch": "fix", "target_branch": "main",
             "sha": "def", "draft": true, "web_url": "https://gitlab.com/g/p/-/merge_requests/7", "updated_at": "2026-11-14T08:30:00.123+00:00" });
         let m = parse_gitlab(&gl);

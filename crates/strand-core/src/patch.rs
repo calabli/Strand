@@ -54,9 +54,10 @@ pub struct PatchPreview {
 
 impl Session {
     fn patch_tmp(&self, text: &str) -> Result<String> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = self.strand_dir()?;
         std::fs::create_dir_all(&dir).map_err(|e| CoreError::git("保存补丁失败", e))?;
-        let f = dir.join("apply.patch");
+        let f = dir.join(format!("apply-{}-{}.patch", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         std::fs::write(&f, text).map_err(|e| CoreError::git("保存补丁失败", e))?;
         Ok(f.to_string_lossy().to_string())
     }
@@ -67,54 +68,62 @@ impl Session {
             return Err(CoreError::new(ErrorCode::InvalidRange, "这不是一个补丁：里面没有找到文件改动（diff）"));
         }
         let f = self.patch_tmp(text)?;
-        let numstat = git_cli::run(self.path(), &["apply", "--numstat", "-z", &f], None)
-            .map_err(|e| CoreError::new(ErrorCode::InvalidRange, "补丁格式不对，读不出来").with_detail(e.detail.unwrap_or_default()))?;
-        let summary = git_cli::run(self.path(), &["apply", "--summary", &f], None).unwrap_or_default();
-        let files = parse_numstat(&numstat, &summary);
-        if files.is_empty() {
-            return Err(CoreError::new(ErrorCode::InvalidRange, "这不是一个补丁：里面没有找到文件改动（diff）"));
-        }
-        refresh_index(self.path());
-        let (fit, reason) = if git_cli::run(self.path(), &["apply", "--check", "--binary", &f], None).is_ok() {
-            (PatchFit::Clean, None)
-        } else {
-            match git_cli::run(self.path(), &["apply", "--check", "--3way", "--binary", &f], None) {
-                Ok(_) => (PatchFit::ThreeWay, None),
-                Err(e) => (PatchFit::Fails, Some(first_error(&e))),
+        let res = (|| {
+            let numstat = git_cli::run(self.path(), &["apply", "--numstat", "-z", &f], None)
+                .map_err(|e| CoreError::new(ErrorCode::InvalidRange, "补丁格式不对，读不出来").with_detail(e.detail.unwrap_or_default()))?;
+            let summary = git_cli::run(self.path(), &["-c", "core.quotepath=false", "apply", "--summary", &f], None).unwrap_or_default();
+            let files = parse_numstat(&numstat, &summary);
+            if files.is_empty() {
+                return Err(CoreError::new(ErrorCode::InvalidRange, "这不是一个补丁：里面没有找到文件改动（diff）"));
             }
-        };
-        Ok(PatchPreview { files, commits: mail_commits(text), fit, reason })
+            refresh_index(self.path());
+            let (fit, reason) = if git_cli::run(self.path(), &["apply", "--check", "--binary", &f], None).is_ok() {
+                (PatchFit::Clean, None)
+            } else {
+                match git_cli::run(self.path(), &["apply", "--check", "--3way", "--binary", &f], None) {
+                    Ok(_) => (PatchFit::ThreeWay, None),
+                    Err(e) => (PatchFit::Fails, Some(first_error(&e))),
+                }
+            };
+            Ok(PatchPreview { files, commits: mail_commits(text), fit, reason })
+        })();
+        let _ = std::fs::remove_file(&f);
+        res
     }
 
     /// Apply a patch. With `commit` true, create commits from mailbox format (git am) and return how many; otherwise apply to the worktree and return 0.
     pub fn patch_apply(&self, text: &str, commit: bool) -> Result<usize> {
         self.require_clean_state()?;
         let f = self.patch_tmp(text)?;
-        refresh_index(self.path());
-        if commit {
-            let n = mail_commits(text).len();
-            if n == 0 {
-                return Err(CoreError::new(ErrorCode::InvalidRange, "这个补丁不带提交说明（不是 git format-patch 生成的），只能应用到工作区"));
-            }
-            return match git_cli::run(self.path(), &["am", "--3way", "--keep-cr", &f], None) {
-                Ok(_) => Ok(n),
-                Err(e) => {
-                    let _ = git_cli::run(self.path(), &["am", "--abort"], None);
-                    Err(CoreError::new(ErrorCode::GitFailed, "补丁没法直接生成提交（和现在的代码对不上），仓库没有改动。可以改成应用到工作区，解决冲突后再提交")
-                        .with_detail(e.detail.unwrap_or_default()))
+        let res = (|| {
+            refresh_index(self.path());
+            if commit {
+                let n = mail_commits(text).len();
+                if n == 0 {
+                    return Err(CoreError::new(ErrorCode::InvalidRange, "这个补丁不带提交说明（不是 git format-patch 生成的），只能应用到工作区"));
                 }
-            };
-        }
-        match git_cli::run(self.path(), &["apply", "--3way", "--binary", &f], None) {
-            Ok(_) => Ok(0),
-            Err(err) => {
-                if self.index_has_conflicts() {
-                    self.set_unstash(&Unstash { source: UnstashSource::Patch, id: String::new(), label: "补丁".into(), drop: false, remainder: None })?;
-                    return Err(CoreError::new(ErrorCode::Conflicts, "补丁和现在的代码有冲突，请逐个处理"));
-                }
-                Err(overwrite_error(err))
+                return match git_cli::run(self.path(), &["am", "--3way", "--keep-cr", &f], None) {
+                    Ok(_) => Ok(n),
+                    Err(e) => {
+                        let _ = git_cli::run(self.path(), &["am", "--abort"], None);
+                        Err(CoreError::new(ErrorCode::GitFailed, "补丁没法直接生成提交（和现在的代码对不上），仓库没有改动。可以改成应用到工作区，解决冲突后再提交")
+                            .with_detail(e.detail.unwrap_or_default()))
+                    }
+                };
             }
-        }
+            match git_cli::run(self.path(), &["apply", "--3way", "--binary", &f], None) {
+                Ok(_) => Ok(0),
+                Err(err) => {
+                    if self.index_has_conflicts() {
+                        self.set_unstash(&Unstash { source: UnstashSource::Patch, id: String::new(), label: "补丁".into(), drop: false, remainder: None })?;
+                        return Err(CoreError::new(ErrorCode::Conflicts, "补丁和现在的代码有冲突，请逐个处理"));
+                    }
+                    Err(overwrite_error(err))
+                }
+            }
+        })();
+        let _ = std::fs::remove_file(&f);
+        res
     }
 }
 
@@ -129,40 +138,48 @@ impl Session {
         if paths.is_empty() {
             return Err(CoreError::new(ErrorCode::NothingSelected, "至少选一个文件"));
         }
+        if id.is_empty() || id.starts_with('-') {
+            return Err(CoreError::new(ErrorCode::NotFound, "提交不存在，日志可能已经变化"));
+        }
         let dir = self.path();
-        let commit = git_cli::run(dir, &["rev-parse", "--verify", "-q", &format!("{id}^{{commit}}")], None)
+        let commit = git_cli::run(dir, &["rev-parse", "--verify", "-q", "--end-of-options", &format!("{id}^{{commit}}")], None)
             .map_err(|_| CoreError::new(ErrorCode::NotFound, "提交不存在，日志可能已经变化"))?
             .trim()
             .to_string();
-        let parent = git_cli::run(dir, &["rev-parse", "--verify", "-q", &format!("{commit}^")], None).map(|s| s.trim().to_string()).unwrap_or_else(|_| EMPTY_TREE.to_string());
+        let parent = git_cli::run(dir, &["rev-parse", "--verify", "-q", "--end-of-options", &format!("{commit}^")], None)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| EMPTY_TREE.to_string());
         let (a, b) = if revert { (commit.as_str(), parent.as_str()) } else { (parent.as_str(), commit.as_str()) };
-        let f = self.strand_dir()?.join("apply.patch");
-        std::fs::create_dir_all(self.strand_dir()?).map_err(|e| CoreError::git("准备改动失败", e))?;
-        let out = format!("--output={}", f.to_string_lossy());
-        let mut args = vec!["diff", "--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-renames", out.as_str(), a, b, "--"];
-        args.extend(paths.iter().map(String::as_str));
-        git_cli::run(dir, &args, None)?;
-        if std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0) == 0 {
-            return Err(CoreError::new(ErrorCode::NothingSelected, "这几个文件在这个提交里没有改动"));
-        }
-        refresh_index(dir);
-        let fs = f.to_string_lossy().to_string();
-        match git_cli::run(dir, &["apply", "--3way", "--binary", &fs], None) {
-            Ok(_) => Ok(()),
-            Err(err) => {
-                if self.index_has_conflicts() {
-                    let label = if revert { "还原的改动" } else { "拣选的改动" };
-                    self.set_unstash(&Unstash { source: UnstashSource::Patch, id: String::new(), label: label.into(), drop: false, remainder: None })?;
-                    return Err(CoreError::new(ErrorCode::Conflicts, "这些改动和现在的代码有冲突，请逐个处理"));
-                }
-                let stderr = err.detail.as_ref().and_then(|d| d.get("stderr")).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                if stderr.contains("does not apply") || stderr.contains("does not exist") || stderr.contains("already exists") {
-                    let msg = if revert { "这些文件后来又改过，没法直接还原（工作区没有改动）。可以先看看这个提交之后的修改" } else { "这些文件和现在的代码对不上，没法应用（工作区没有改动）" };
-                    return Err(CoreError::new(ErrorCode::GitFailed, msg).with_detail(err.detail.unwrap_or_default()));
-                }
-                Err(overwrite_error(err))
+        let fs = self.patch_tmp("")?;
+        let f = std::path::PathBuf::from(&fs);
+        let res = (|| {
+            let out = format!("--output={fs}");
+            let mut args = vec!["diff", "--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-renames", out.as_str(), a, b, "--"];
+            args.extend(paths.iter().map(String::as_str));
+            git_cli::run(dir, &args, None)?;
+            if std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0) == 0 {
+                return Err(CoreError::new(ErrorCode::NothingSelected, "这几个文件在这个提交里没有改动"));
             }
-        }
+            refresh_index(dir);
+            match git_cli::run(dir, &["apply", "--3way", "--binary", &fs], None) {
+                Ok(_) => Ok(()),
+                Err(err) => {
+                    if self.index_has_conflicts() {
+                        let label = if revert { "还原的改动" } else { "拣选的改动" };
+                        self.set_unstash(&Unstash { source: UnstashSource::Patch, id: String::new(), label: label.into(), drop: false, remainder: None })?;
+                        return Err(CoreError::new(ErrorCode::Conflicts, "这些改动和现在的代码有冲突，请逐个处理"));
+                    }
+                    let stderr = err.detail.as_ref().and_then(|d| d.get("stderr")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    if stderr.contains("does not apply") || stderr.contains("does not exist") || stderr.contains("already exists") {
+                        let msg = if revert { "这些文件后来又改过，没法直接还原（工作区没有改动）。可以先看看这个提交之后的修改" } else { "这些文件和现在的代码对不上，没法应用（工作区没有改动）" };
+                        return Err(CoreError::new(ErrorCode::GitFailed, msg).with_detail(err.detail.unwrap_or_default()));
+                    }
+                    Err(overwrite_error(err))
+                }
+            }
+        })();
+        let _ = std::fs::remove_file(&f);
+        res
     }
 
     /// Replace a worktree file with its content at a revision (like JetBrains' Get from Revision).
@@ -170,11 +187,17 @@ impl Session {
     pub fn file_restore(&self, id: &str, path: &str) -> Result<()> {
         let dir = self.path();
         crate::file_history::check_rel_path(path)?;
-        let exists = git_cli::run(dir, &["cat-file", "-e", &format!("{id}:{path}")], None).is_ok();
+        if id.is_empty() || id.starts_with('-') {
+            return Err(CoreError::new(ErrorCode::NotFound, "提交不存在，日志可能已经变化"));
+        }
+        let commit = git_cli::run(dir, &["rev-parse", "--verify", "-q", "--end-of-options", &format!("{id}^{{commit}}")], None)
+            .map_err(|_| CoreError::new(ErrorCode::NotFound, "提交不存在，日志可能已经变化"))?
+            .trim()
+            .to_string();
+        let exists = git_cli::run(dir, &["cat-file", "-e", "--end-of-options", &format!("{commit}:{path}")], None).is_ok();
         if exists {
-            git_cli::run(dir, &["restore", &format!("--source={id}"), "--worktree", "--", path], None)?;
+            git_cli::run(dir, &["restore", &format!("--source={commit}"), "--worktree", "--", path], None)?;
         } else {
-            git_cli::run(dir, &["rev-parse", "--verify", "-q", &format!("{id}^{{commit}}")], None).map_err(|_| CoreError::new(ErrorCode::NotFound, "提交不存在，日志可能已经变化"))?;
             let full = crate::file_history::inside_worktree(dir, path)?;
             if full.exists() {
                 std::fs::remove_file(&full).map_err(|e| CoreError::git("删除文件失败", e))?;
@@ -239,7 +262,8 @@ pub fn mail_commits(text: &str) -> Vec<PatchCommit> {
         }
     };
     for line in text.lines() {
-        let is_from = line.len() > 46 && line.starts_with("From ") && line[5..45].bytes().all(|b| b.is_ascii_hexdigit()) && line.as_bytes()[45] == b' ';
+        let b = line.as_bytes();
+        let is_from = b.len() > 46 && b.starts_with(b"From ") && b[5..45].iter().all(u8::is_ascii_hexdigit) && b[45] == b' ';
         if is_from {
             flush(&mut out, &mut subject, &mut author);
             in_head = true;
@@ -377,4 +401,20 @@ fn decode_b64(s: &str) -> Option<Vec<u8>> {
 fn first_error(e: &CoreError) -> String {
     let text = e.detail.as_ref().and_then(|d| d.get("stderr").and_then(|s| s.as_str()).map(str::to_string)).unwrap_or_else(|| e.detail.as_ref().map(|d| d.to_string()).unwrap_or_default());
     text.lines().find(|l| l.starts_with("error:")).map(|l| l.trim_start_matches("error:").trim().to_string()).unwrap_or_else(|| e.message.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mail_commits_handles_multibyte_from_line() {
+        // Multi-byte UTF-8 line starting with "From " crossing byte offset 45 must not panic
+        let utf8_line = "From aaaaaaaaaaaaaaaaaaaa中文字符测试跨边界的一段很长的文字内容\nSubject: not a commit\n";
+        assert!(mail_commits(utf8_line).is_empty());
+        let valid = "From 0123456789abcdef0123456789abcdef01234567 Mon Sep 17 00:00:00 2001\nFrom: Alice <a@b.c>\nSubject: [PATCH] hello\n\nbody\n";
+        let cs = mail_commits(valid);
+        assert_eq!(cs.len(), 1);
+        assert_eq!((cs[0].title.as_str(), cs[0].author.as_str()), ("hello", "Alice"));
+    }
 }

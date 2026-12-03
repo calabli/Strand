@@ -158,7 +158,11 @@ impl Session {
         let busy = "合并或变基还没完成";
         let gate = |c: Cap| if normal { c } else { Cap::no(busy) };
 
-        let cherry_pick = gate(Cap::when(!in_history, "这个提交已经在当前分支的历史里"));
+        let cherry_pick = gate(if in_history {
+            Cap::no("这个提交已经在当前分支的历史里")
+        } else {
+            Cap::when(!is_merge, "合并提交不能直接拣选")
+        });
         let checkout = gate(Cap::yes());
         let reset = gate(if !on_branch {
             Cap::no("现在不在任何分支上")
