@@ -269,6 +269,35 @@ fn external_changes_mark_affected_steps() {
     assert_eq!(s.oplog_undo(None, false).unwrap_err().code, ErrorCode::StateDiverged);
 }
 
+/// With core.autocrlf (the Windows default) files on disk have CRLF while Git stores LF: a file Strand itself wrote
+/// back isn't "changed elsewhere" because its bytes differ from the blob, but a real edit still is
+#[test]
+fn autocrlf_files_are_not_changed_elsewhere() {
+    let d = repo();
+    let p = d.path();
+    git(p, &["config", "core.autocrlf", "true"]);
+    write(p, "c.txt", "c1\r\nc2\r\n");
+    git(p, &["add", "c.txt"]);
+    git(p, &["commit", "-q", "-m", "加 c"]);
+    let blob = git(p, &["rev-parse", "HEAD:c.txt"]);
+    assert_eq!(git(p, &["cat-file", "-p", &blob]), "c1\nc2", "Git 里存的是 LF");
+
+    let mut s = Session::open(p).unwrap();
+    write(p, "c.txt", "c1\r\n改了\r\n");
+    s.run_op("丢弃改动", OpKind::Other, |s| s.changes_discard(&["c.txt".into()])).unwrap();
+    assert_eq!(read(p, "c.txt"), "c1\r\nc2\r\n", "检出时换回 CRLF");
+    let l = s.oplog_list(10).unwrap();
+    assert!(l.entries[0].undoable, "{:?}", l.entries[0].reason);
+    // Undo brings the discarded edit back, redo discards it again
+    s.oplog_undo(None, false).unwrap();
+    assert_eq!(read(p, "c.txt"), "c1\r\n改了\r\n");
+    s.oplog_redo().unwrap();
+    assert_eq!(read(p, "c.txt"), "c1\r\nc2\r\n");
+    // A real edit afterwards (still CRLF) is noticed
+    write(p, "c.txt", "c1\r\n编辑器里改的\r\n");
+    assert_eq!(s.oplog_list(10).unwrap().entries[0].reason.as_deref(), Some("c.txt 在别处被修改过"));
+}
+
 /// Secondary ops during a conflict must not clobber the pending merge snapshot
 #[test]
 fn pending_op_not_overwritten_during_conflict() {

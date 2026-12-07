@@ -1397,7 +1397,11 @@ fn write_set(repo: &git2::Repository, root: &Path, set: &FileSet) -> Result<()> 
             dir = d.parent();
         }
     }
-    // Pass 2: write target files (skipping submodule gitlinks 0o160000)
+    // Pass 2: write target files (skipping submodule gitlinks 0o160000). Regular files go through Git's checkout, so
+    // line endings (core.autocrlf, eol attributes) and smudge filters come out as a checkout would write them:
+    // snapshots stored them through the clean filters. Symlinks and LFS pointers (resolved from the local LFS store,
+    // never downloaded) are written here.
+    let mut checkout: Vec<(&str, git2::Oid, u32)> = Vec::new();
     for (p, v) in set {
         let Some((id, mode)) = v else { continue };
         if *mode == 0o160000 {
@@ -1410,14 +1414,42 @@ fn write_set(repo: &git2::Repository, root: &Path, set: &FileSet) -> Result<()> 
         }
         let _ = std::fs::remove_file(&full);
         let raw = blob.content();
-        let data = if *mode != 0o120000 && crate::lfs::parse_pointer(raw).is_some() {
-            crate::lfs::resolve_bytes(repo, raw.to_vec())
+        if *mode == 0o120000 {
+            write_file(&full, raw, *mode)?;
+        } else if crate::lfs::parse_pointer(raw).is_some() {
+            write_file(&full, &crate::lfs::resolve_bytes(repo, raw.to_vec()), *mode)?;
         } else {
-            raw.to_vec()
-        };
-        write_file(&full, &data, *mode)?;
+            checkout.push((p, *id, *mode));
+        }
+    }
+    if !checkout.is_empty()
+        && let Err(e) = checkout_blobs(repo, root, &checkout)
+    {
+        // Git couldn't write them: the stored bytes are still the right content, only without the checkout conversions
+        crate::console::note(&format!("恢复文件时 git checkout-index 失败，直接写入：{}", e.message));
+        for (p, id, mode) in checkout {
+            let blob = repo.find_blob(id).map_err(git_err("恢复文件失败"))?;
+            write_file(&root.join(p), blob.content(), mode)?;
+        }
     }
     Ok(())
+}
+
+/// Write blobs to the worktree with `git checkout-index` from a temporary index (the real index is restored separately)
+fn checkout_blobs(repo: &git2::Repository, root: &Path, files: &[(&str, git2::Oid, u32)]) -> Result<()> {
+    let dir = repo.path().join("strand");
+    std::fs::create_dir_all(&dir).map_err(|e| CoreError::git("恢复文件失败", e))?;
+    let tmp = dir.join(format!("restore-index.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let index = tmp.to_string_lossy().into_owned();
+    let env = [("GIT_INDEX_FILE", index.as_str())];
+    let info: String = files.iter().map(|(p, id, mode)| format!("{mode:o} {id}\t{p}\0")).collect();
+    let paths: String = files.iter().map(|(p, ..)| format!("{p}\0")).collect();
+    let r = crate::git_cli::run_env(root, &["update-index", "-z", "--index-info"], Some(&info), &env)
+        .and_then(|_| crate::git_cli::run_env(root, &["checkout-index", "-f", "-z", "--stdin"], Some(&paths), &env));
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(tmp.with_extension(format!("{}.lock", std::process::id())));
+    r.map(|_| ())
 }
 
 /// Restore the stash list to `list` (newest first): clear it, then push back from oldest to newest, keeping messages
