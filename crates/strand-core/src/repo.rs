@@ -65,10 +65,7 @@ pub struct LoadStats {
 impl Session {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let repo = gix::discover(path).map_err(|e| {
-            CoreError::new(ErrorCode::NotARepo, "这个文件夹不是 Git 仓库")
-                .with_detail(serde_json::json!({ "path": path.display().to_string(), "source": e.to_string() }))
-        })?;
+        let repo = gix::discover(path).map_err(|e| explain_open_failure(path, None, &e.to_string()))?;
         // The reftable ref backend (git init --ref-format=reftable) can't be read by gix or libgit2; say so instead
         // of failing later with "can't read HEAD"
         if repo.common_dir().join("reftable").is_dir() {
@@ -76,6 +73,12 @@ impl Session {
                 .with_detail(serde_json::json!({ "path": path.display().to_string() })));
         }
         let root = repo.workdir().unwrap_or_else(|| repo.git_dir()).to_path_buf();
+        // Worktree status, diffs and branch lists use libgit2, which is stricter than gix (it refuses a folder owned by
+        // another user, and repository extensions it doesn't know): find that out now, with a reason, rather than as a
+        // bare "can't open the repository" on the first status read
+        if let Err(e) = git2::Repository::open(&root) {
+            return Err(explain_open_failure(&root, Some(&e), e.message()));
+        }
         let mut s = Session {
             repo: repo.into_sync(),
             path: root,
@@ -437,6 +440,67 @@ fn has_changed_paths(objects: &Path) -> bool {
     !layers.is_empty() && layers.iter().all(|p| has(p))
 }
 
+/// Why a folder can't be opened as a repository, as a message that says what to do. `git2_err` is libgit2's error
+/// when gix could open it but libgit2 couldn't; `source` is the underlying error text, kept in the detail.
+pub(crate) fn explain_open_failure(path: &Path, git2_err: Option<&git2::Error>, source: &str) -> CoreError {
+    let shown = path.display().to_string();
+    let err = |msg: String| CoreError::new(ErrorCode::NotARepo, msg).with_detail(serde_json::json!({ "path": shown, "source": source }));
+    // The nearest `.git` at or above the folder: a directory, or a file pointing at a worktree's git dir
+    let Some(dot_git) = path.ancestors().map(|d| d.join(".git")).find(|g| g.symlink_metadata().is_ok()) else {
+        // A bare repository has no `.git`: only libgit2's own reasons below can apply
+        return git2_err.map(|e| libgit2_reason(path, e, &err)).unwrap_or_else(|| err("这个文件夹不是 Git 仓库".into()));
+    };
+    let git_dir = if dot_git.is_file() {
+        let text = std::fs::read_to_string(&dot_git).unwrap_or_default();
+        let Some(target) = text.lines().find_map(|l| l.strip_prefix("gitdir:")).map(str::trim) else {
+            return err(format!("{} 不是有效的 Git 仓库：.git 文件里没有 gitdir", dot_git.display()));
+        };
+        let target = dot_git.parent().unwrap_or(path).join(target);
+        if !target.is_dir() {
+            // A linked worktree whose main repository was moved or deleted
+            return err(format!("这个工作目录找不到主仓库（{}）。主仓库移动过的话，在主仓库里运行 git worktree repair {}", target.display(), dot_git.parent().unwrap_or(path).display()));
+        }
+        target
+    } else {
+        dot_git
+    };
+    // A worktree's git dir names the shared one in `commondir`; repository-wide settings live there
+    let common = std::fs::read_to_string(git_dir.join("commondir")).map(|c| git_dir.join(c.trim())).unwrap_or_else(|_| git_dir.clone());
+    if let Ok(cfg) = git2::Config::open(&common.join("config")) {
+        if cfg.get_string("extensions.objectformat").is_ok_and(|f| f.eq_ignore_ascii_case("sha256")) {
+            return err("这个仓库用 SHA-256 格式（git init --object-format=sha256），Strand 还不支持".into());
+        }
+        if cfg.get_string("extensions.refstorage").is_ok_and(|f| f.eq_ignore_ascii_case("reftable")) {
+            return err("这个仓库用 reftable 格式存放引用，Strand 还不支持".into());
+        }
+    }
+    if let Some(e) = git2_err {
+        return libgit2_reason(path, e, &err);
+    }
+    if std::fs::read_dir(&git_dir).is_err() {
+        return err(format!("没有权限读取 {}", git_dir.display()));
+    }
+    err("这个文件夹不是 Git 仓库".into())
+}
+
+/// The reason behind a libgit2 open failure
+fn libgit2_reason(path: &Path, e: &git2::Error, err: &dyn Fn(String) -> CoreError) -> CoreError {
+    let msg = e.message().to_lowercase();
+    if e.code() == git2::ErrorCode::Owner || msg.contains("not owned by current user") {
+        return err(format!(
+            "这个仓库文件夹的所有者不是当前用户，Git 出于安全考虑拒绝打开（外接硬盘、网络共享盘、用 sudo 克隆的仓库常见）。确认可信的话，运行 git config --global --add safe.directory \"{}\" 后再打开",
+            path.display()
+        ));
+    }
+    if msg.contains("extension") {
+        return err(format!("这个仓库用了 Strand 还不支持的格式（{}）", e.message()));
+    }
+    if msg.contains("permission denied") {
+        return err(format!("没有权限读取这个仓库：{}", path.display()));
+    }
+    err(format!("打开仓库失败：{}", e.message()))
+}
+
 #[cfg(test)]
 mod changed_paths_tests {
     use super::has_changed_paths;
@@ -468,5 +532,26 @@ mod changed_paths_tests {
         std::fs::remove_file(&cg).unwrap();
         git(p, &["commit-graph", "write", "--reachable", "--split", "--changed-paths"]);
         assert!(has_changed_paths(&objects));
+    }
+}
+
+#[cfg(test)]
+mod open_failure_tests {
+    use super::explain_open_failure;
+    use crate::error::ErrorCode;
+    use std::path::Path;
+
+    /// libgit2 refuses a folder owned by another user (its safe.directory check): say so and give the command
+    #[test]
+    fn ownership_refusal_gives_the_fix() {
+        let e = git2::Error::new(git2::ErrorCode::Owner, git2::ErrorClass::Config, "repository path '/Volumes/USB/proj/' is not owned by current user");
+        let c = explain_open_failure(Path::new("/Volumes/USB/proj"), Some(&e), e.message());
+        assert_eq!(c.code, ErrorCode::NotARepo);
+        assert!(c.message.contains("所有者不是当前用户"), "{}", c.message);
+        assert!(c.message.contains("git config --global --add safe.directory \"/Volumes/USB/proj\""), "{}", c.message);
+        // Other libgit2 failures keep its message
+        let e = git2::Error::new(git2::ErrorCode::GenericError, git2::ErrorClass::Repository, "unsupported extension name extensions.foo");
+        let c = explain_open_failure(Path::new("/nowhere/at/all"), Some(&e), e.message());
+        assert!(c.message.contains("不支持的格式") && c.message.contains("extensions.foo"), "{}", c.message);
     }
 }

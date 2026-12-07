@@ -199,3 +199,52 @@ fn reftable_repository_is_reported() {
     assert_eq!(err.code, ErrorCode::NotARepo);
     assert!(err.message.contains("reftable"), "{}", err.message);
 }
+
+fn git_ok(dir: &Path, args: &[&str]) -> bool {
+    Command::new("git").args(args).current_dir(dir).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").status().unwrap().success()
+}
+
+/// Opening something that can't be opened says why and what to do
+#[test]
+fn open_failures_say_why() {
+    // A plain folder
+    let d = tempfile::tempdir().unwrap();
+    let e = Session::open(d.path()).err().expect("a plain folder isn't a repository");
+    assert_eq!((e.code, e.message.as_str()), (ErrorCode::NotARepo, "这个文件夹不是 Git 仓库"));
+
+    // A linked worktree whose main repository was deleted
+    let main = tempfile::tempdir().unwrap();
+    let wt_parent = tempfile::tempdir().unwrap();
+    let wt = wt_parent.path().join("wt");
+    let m = main.path().join("repo");
+    std::fs::create_dir(&m).unwrap();
+    assert!(git_ok(&m, &["init", "-q", "-b", "main"]));
+    assert!(git_ok(&m, &["-c", "user.name=a", "-c", "user.email=a@x", "commit", "-q", "--allow-empty", "-m", "init"]));
+    assert!(git_ok(&m, &["worktree", "add", "-q", "-b", "side", wt.to_str().unwrap()]));
+    std::fs::remove_dir_all(&m).unwrap();
+    let e = Session::open(&wt).err().expect("the worktree's main repository is gone");
+    assert!(e.message.contains("找不到主仓库") && e.message.contains("git worktree repair"), "{}", e.message);
+
+    // A SHA-256 repository (Git 2.29+)
+    let d = tempfile::tempdir().unwrap();
+    if git_ok(d.path(), &["init", "-q", "--object-format=sha256"]) {
+        let e = Session::open(d.path()).err().expect("SHA-256 repositories aren't supported");
+        assert!(e.message.contains("SHA-256"), "{}", e.message);
+    }
+}
+
+/// A repository whose .git can't be read
+#[cfg(unix)]
+#[test]
+fn unreadable_repository_says_permission() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    assert!(git_ok(d.path(), &["init", "-q"]));
+    let g = d.path().join(".git");
+    std::fs::set_permissions(&g, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let r = Session::open(d.path());
+    std::fs::set_permissions(&g, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let e = r.err().expect("an unreadable .git can't be opened");
+    assert!(e.message.contains("没有权限"), "{}", e.message);
+}
+
