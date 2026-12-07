@@ -2,9 +2,10 @@
 // colors as the file view and diffs; in languages where every bracket has a partner, one without is marked. Brackets
 // inside strings and comments (by the syntax tree) don't count. Markup tags (XML, HTML, JSX) are colored the same way:
 // an element's start and end tags take the color of its depth, and in XML a tag without its partner is marked.
-// Recomputed when the text or the parse changes; very large files are left alone.
+// Recomputed when the text or the parse changes: right away in small files; in larger ones the colors move with the
+// edit at once and the full rescan waits until typing pauses, so typing never waits on it. Very large files are left alone.
 
-import { RangeSetBuilder } from "@codemirror/state";
+import { RangeSetBuilder, StateEffect } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate } from "@codemirror/view";
 import { syntaxTree } from "@codemirror/language";
 import { CLOSE, LEVELS, OPEN, strictBrackets } from "../highlight/brackets";
@@ -14,6 +15,10 @@ type Tree = ReturnType<typeof syntaxTree>;
 
 /** Over this many characters the editor doesn't color brackets (each edit rescans the file) */
 const MAX = 200_000;
+/** From this many characters the rescan waits for a pause in typing */
+const LAZY = 20_000;
+const PAUSE_MS = 150;
+const rescan = StateEffect.define<null>();
 /** Syntax node names whose brackets are text, not code */
 const QUIET = /string|comment|regexp|char|quote|doctag|attributevalue/i;
 /** Elements (each adds a level), the tags inside them, and the parts of a tag that are colored: "<", "</", the name, ">", "/>" */
@@ -106,11 +111,29 @@ export function rainbowBrackets(path: string) {
   return ViewPlugin.fromClass(
     class {
       decorations: DecorationSet;
+      timer: ReturnType<typeof setTimeout> | undefined;
       constructor(view: EditorView) {
         this.decorations = build(view, strict, strictTags);
       }
       update(u: ViewUpdate) {
-        if (u.docChanged || syntaxTree(u.state) !== syntaxTree(u.startState)) this.decorations = build(u.view, strict, strictTags);
+        const now = u.transactions.some((tr) => tr.effects.some((e) => e.is(rescan)));
+        const changed = u.docChanged || syntaxTree(u.state) !== syntaxTree(u.startState);
+        if (now || (changed && u.state.doc.length < LAZY)) {
+          clearTimeout(this.timer);
+          this.timer = undefined;
+          this.decorations = build(u.view, strict, strictTags);
+        } else if (changed) {
+          if (u.docChanged) this.decorations = this.decorations.map(u.changes);
+          clearTimeout(this.timer);
+          const view = u.view;
+          this.timer = setTimeout(() => {
+            this.timer = undefined;
+            view.dispatch({ effects: rescan.of(null) });
+          }, PAUSE_MS);
+        }
+      }
+      destroy() {
+        clearTimeout(this.timer);
       }
     },
     { decorations: (v) => v.decorations },

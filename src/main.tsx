@@ -19,7 +19,11 @@ function Root() {
   );
 }
 
-ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
+// When a module without its own hot-update boundary changes in development, this file runs again: draw into the same
+// root instead of creating a second one on the same element (React warns about that)
+const root: ReactDOM.Root = import.meta.hot?.data.root ?? ReactDOM.createRoot(document.getElementById("root") as HTMLElement);
+if (import.meta.hot) import.meta.hot.data.root = root;
+root.render(
   <React.StrictMode>
     <Root />
   </React.StrictMode>,
