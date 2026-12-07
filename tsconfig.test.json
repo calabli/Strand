@@ -1,0 +1,9 @@
+{
+  // The frontend tests run in Node (vitest), so they get Node's types; the app's own code doesn't
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["node"]
+  },
+  "include": ["src"],
+  "exclude": []
+}

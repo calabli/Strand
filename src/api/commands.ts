@@ -355,7 +355,7 @@ export const api = {
   changesDiscard: (paths: string[]): Promise<Written<null>> => (inTauri ? call("changes_discard", { paths }) : mock.changesDiscard(paths)),
   lineRollbacks: (path: string): Promise<LineRollbackPlan | null> => (inTauri ? call("line_rollbacks", { path }) : Promise.resolve(null)),
   rollbackLine: (repo: string, path: string, stamp: string, index: number): Promise<Written<string>> =>
-    inTauri ? call("rollback_line", { repo, path, stamp, index }) : Promise.reject(new ApiError({ code: "NO_REPO", message: t("没有打开的仓库") })),
+    inTauri ? call("rollback_line", { repo, path, stamp, index }) : Promise.reject(new ApiError({ code: "NO_REPO", message: t("还没有打开仓库") })),
   untrackedAdd: (path: string): Promise<Written<null>> => (inTauri ? call("untracked_add", { path }) : mock.untracked("add", path)),
   untrackedIgnore: (path: string): Promise<Written<null>> => (inTauri ? call("untracked_ignore", { path }) : mock.untracked("ignore", path)),
   /** Move to the system Trash */

@@ -19,7 +19,7 @@ env:
 
 jobs:
   test:
-    name: Test (core + typecheck)
+    name: Test (core + frontend)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -46,6 +46,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
 
       - run: pnpm typecheck
+
+      - run: pnpm test:web
 
       - run: cargo test -p strand-core
 

@@ -1,7 +1,7 @@
 // Syntax highlighting (diffs, full file text): language detected by extension, colored on a background thread (doesn't block the UI), producing per-line colored runs.
 // Files that are too large (over 1 MB or 20k lines) aren't colored so opening stays fast (spec §17 "syntax highlighting: evaluate the impact on diff opening speed").
 
-import type { Tok } from "./hl.worker";
+import type { Tok } from "./lines";
 export type { Tok };
 
 const EXT: Record<string, string> = {
