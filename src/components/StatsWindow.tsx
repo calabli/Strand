@@ -18,6 +18,7 @@ const RANGES: { k: Range; label: () => string }[] = [
   { k: "all", label: () => t("全部") },
 ];
 const KEY = "strand.statsRange";
+const ALL_KEY = "strand.statsAllFiles";
 const WEEKDAYS = () => [t("周一"), t("周二"), t("周三"), t("周四"), t("周五"), t("周六"), t("周日")];
 
 const num = (n: number) => n.toLocaleString();
@@ -38,6 +39,13 @@ export function StatsWindow({ branch, onClose, onAuthor }: { branch: string; onC
       return "365";
     }
   });
+  const [allFiles, setAllFiles] = useState(() => {
+    try {
+      return localStorage.getItem(ALL_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
   const [data, setData] = useState<Contributions | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -47,6 +55,7 @@ export function StatsWindow({ branch, onClose, onAuthor }: { branch: string; onC
   useEffect(() => {
     try {
       localStorage.setItem(KEY, range);
+      localStorage.setItem(ALL_KEY, allFiles ? "1" : "0");
     } catch {
       /* Only for this session */
     }
@@ -54,14 +63,14 @@ export function StatsWindow({ branch, onClose, onAuthor }: { branch: string; onC
     setLoading(true);
     setError(null);
     const since = range === "all" ? null : Math.floor(Date.now() / 1000) - Number(range) * 86400;
-    api.contributions(since).then(
+    api.contributions(since, allFiles).then(
       (d) => live && (setData(d), setLoading(false)),
       (e) => live && (setError(errOf(e).message), setLoading(false)),
     );
     return () => {
       live = false;
     };
-  }, [range]);
+  }, [range, allFiles]);
 
   /** Show a tooltip next to a mark (coordinates relative to the scrolling body) */
   const show = (e: React.MouseEvent | React.FocusEvent, lines: string[]) => {
@@ -121,6 +130,13 @@ export function StatsWindow({ branch, onClose, onAuthor }: { branch: string; onC
                 </>
               )}
               <p className="dim small stats-note">{t("只算当前分支的历史，不含合并提交；作者按 .mailmap 合并；时间按作者自己的时区。")}</p>
+              {!data.no_lines && (
+                <label className="dim small stats-note check">
+                  <input type="checkbox" checked={allFiles} onChange={(e) => setAllFiles(e.target.checked)} />{" "}
+                  {t("改动行数包括锁文件和压缩过的文件（pnpm-lock.yaml、Cargo.lock、*.min.js 等）")}
+                  {!allFiles && data.skipped > 0 && <> · {t("这次没算 {0} 行", num(data.skipped))}</>}
+                </label>
+              )}
             </div>
           )}
           {tip && (

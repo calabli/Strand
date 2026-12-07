@@ -944,6 +944,8 @@ export interface Contributions {
   deleted: number;
   /** Lines weren't counted (partial clone) */
   no_lines: boolean;
+  /** Lines in lockfiles and minified files left out of the counts */
+  skipped: number;
 }
 
 /** Repository size (bytes) for maintenance */

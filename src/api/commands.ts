@@ -255,7 +255,7 @@ export const api = {
   repoGc: (taskId: string, aggressive: boolean): Promise<Written<null>> => (inTauri ? call("repo_gc", { taskId, aggressive }) : mock.repoGc()),
   rerereGet: (): Promise<boolean> => (inTauri ? call("rerere_get") : mock.rerereGet()),
   rerereSet: (on: boolean): Promise<void> => (inTauri ? call("rerere_set", { on }) : mock.rerereSet(on)),
-  contributions: (since: number | null): Promise<Contributions> => (inTauri ? call("contributions", { since }) : mock.contributions(since)),
+  contributions: (since: number | null, allFiles = false): Promise<Contributions> => (inTauri ? call("contributions", { since, allFiles }) : mock.contributions(since)),
   /** Where origin is hosted; null when it isn't GitHub or GitLab */
   hostingInfo: (): Promise<Hosting | null> => (inTauri ? call("hosting_info") : mock.hostingInfo()),
   hostingSetToken: (token: string): Promise<void> => (inTauri ? call("hosting_set_token", { token }) : mock.hostingSetToken(token)),

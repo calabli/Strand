@@ -1282,6 +1282,7 @@ export const contributions = (since: number | null) => {
     added: list.reduce((n, a) => n + a.added, 0),
     deleted: list.reduce((n, a) => n + a.deleted, 0),
     no_lines: false,
+    skipped: 1840,
   });
 };
 

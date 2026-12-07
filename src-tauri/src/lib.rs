@@ -811,9 +811,9 @@ async fn branches_delete(state: State<'_, AppState>, names: Vec<String>) -> CmdR
 
 /// Contribution statistics of the current branch since a time (Unix seconds; None = all history); runs without holding the repository
 #[tauri::command]
-async fn contributions(state: State<'_, AppState>, since: Option<i64>) -> CmdResult<strand_core::stats::Contributions> {
+async fn contributions(state: State<'_, AppState>, since: Option<i64>, all_files: Option<bool>) -> CmdResult<strand_core::stats::Contributions> {
     let path = repo_path(&state)?;
-    tauri::async_runtime::spawn_blocking(move || strand_core::stats::contributions(&path, since))
+    tauri::async_runtime::spawn_blocking(move || strand_core::stats::contributions(&path, since, all_files.unwrap_or(false)))
         .await
         .map_err(|e| CoreError::git("后台任务异常结束", e))?
 }

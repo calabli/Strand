@@ -2,7 +2,8 @@
 //! commits are made (weekday × hour, in each author's own time zone). One `git log --shortstat` over a time range;
 //! merge commits are left out (their changes are counted in the commits they merge). Authors are grouped by name and
 //! email after .mailmap. In a partial clone file contents may be missing locally, so lines aren't counted there
-//! (counting would download every changed file).
+//! (counting would download every changed file). Lines in lockfiles and minified files are left out unless asked
+//! for: one dependency update rewrites thousands of them and would drown out the work people actually wrote.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -46,6 +47,8 @@ pub struct Contributions {
     pub deleted: u64,
     /// Lines weren't counted (partial clone)
     pub no_lines: bool,
+    /// Lines (added + deleted) in generated files that were left out of the counts
+    pub skipped: u64,
 }
 
 const FORMAT: &str = "--format=%x1e%aN%x1f%aE%x1f%at%x1f%ad";
@@ -54,12 +57,13 @@ const FORMAT: &str = "--format=%x1e%aN%x1f%aE%x1f%at%x1f%ad";
 /// commits by author date, so the range must too. `git log --since` only knows the committer date, which is normally
 /// the same or later (rebases and cherry-picks move it forward), so it serves as a quick pre-filter that returns a
 /// superset, and [`parse`] drops the commits authored before `since`.
-pub fn contributions(dir: &Path, since: Option<i64>) -> Result<Contributions> {
+/// `all_files` counts lines in lockfiles and minified files too.
+pub fn contributions(dir: &Path, since: Option<i64>, all_files: bool) -> Result<Contributions> {
     let no_lines = crate::log_filter::is_partial_clone(dir);
     let since_arg = since.map(|s| format!("--since=@{s}"));
-    let mut args = vec!["log", "--no-merges", FORMAT, "--date=format:%Y-%m|%u|%H"];
+    let mut args = vec!["-c", "core.quotepath=false", "log", "--no-merges", FORMAT, "--date=format:%Y-%m|%u|%H"];
     if !no_lines {
-        args.push("--shortstat");
+        args.push("--numstat");
     }
     if let Some(s) = &since_arg {
         args.push(s);
@@ -69,13 +73,14 @@ pub fn contributions(dir: &Path, since: Option<i64>) -> Result<Contributions> {
         // No commits yet: nothing to count
         if git2::Repository::open(dir).is_ok_and(|r| r.head().is_err()) { Ok(String::new()) } else { Err(e) }
     })?;
-    let mut c = parse(&out, since);
+    let mut c = parse(&out, since, all_files);
     c.no_lines = no_lines;
     Ok(c)
 }
 
-/// Read `git log` output in FORMAT (with --shortstat or without), keeping commits authored at or after `since`
-pub fn parse(out: &str, since: Option<i64>) -> Contributions {
+/// Read `git log` output in FORMAT (with --numstat, --shortstat or neither), keeping commits authored at or after
+/// `since`. With --numstat, lines in generated files are left out unless `all_files`.
+pub fn parse(out: &str, since: Option<i64>, all_files: bool) -> Contributions {
     let mut authors: HashMap<(String, String), AuthorStats> = HashMap::new();
     let mut months: HashMap<String, MonthStats> = HashMap::new();
     let mut heat = vec![[0u32; 24]; 7];
@@ -91,7 +96,19 @@ pub fn parse(out: &str, since: Option<i64>) -> Contributions {
         if since.is_some_and(|s| time < s) {
             continue;
         }
-        let (added, deleted) = lines.find(|l| l.contains("changed")).map(shortstat).unwrap_or((0, 0));
+        let (mut added, mut deleted) = (0, 0);
+        for l in lines {
+            if let Some((a, d, path)) = numstat(l) {
+                if all_files || !is_generated(path) {
+                    added += a;
+                    deleted += d;
+                } else {
+                    total.skipped += a + d;
+                }
+            } else if l.contains("changed") {
+                (added, deleted) = shortstat(l);
+            }
+        }
         let d: Vec<&str> = f[3].split('|').collect();
         let (month, wd, hour) = (d.first().copied().unwrap_or(""), d.get(1).and_then(|x| x.parse::<usize>().ok()), d.get(2).and_then(|x| x.parse::<usize>().ok()));
 
@@ -127,6 +144,27 @@ pub fn parse(out: &str, since: Option<i64>) -> Contributions {
     total.months = fill_months(months);
     total.heat = heat;
     total
+}
+
+/// "10\t2\tsrc/a.rs" → (10, 2, "src/a.rs"); binary files ("-\t-\t…") count no lines
+fn numstat(l: &str) -> Option<(u64, u64, &str)> {
+    let mut f = l.splitn(3, '\t');
+    let (a, d, path) = (f.next()?, f.next()?, f.next()?);
+    let n = |x: &str| if x == "-" { Some(0) } else { x.parse().ok() };
+    Some((n(a)?, n(d)?, path))
+}
+
+/// Lockfiles and minified files: written by tools, not people. `path` may be a rename ("a => b", "dir/{a => b}/f").
+pub fn is_generated(path: &str) -> bool {
+    let p = path.rfind("=> ").map_or(path, |i| &path[i + 3..]);
+    let name = p.rsplit('/').next().unwrap_or(p).trim_end_matches(['}', '"']);
+    const LOCKS: &[&str] = &[
+        "pnpm-lock.yaml", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "bun.lock", "bun.lockb", "deno.lock",
+        "Cargo.lock", "Gemfile.lock", "poetry.lock", "Pipfile.lock", "uv.lock", "pdm.lock", "composer.lock", "go.sum",
+        "Podfile.lock", "Package.resolved", "pubspec.lock", "mix.lock", "flake.lock", "packages.lock.json",
+        "gradle.lockfile", "conan.lock", "paket.lock", "Manifest.toml",
+    ];
+    LOCKS.contains(&name) || [".min.js", ".min.css", ".min.mjs"].iter().any(|e| name.ends_with(e))
 }
 
 /// "3 files changed, 10 insertions(+), 2 deletions(-)" → (10, 2)
@@ -175,7 +213,7 @@ mod tests {
         let out = "\x1eLin Xia\x1flin@example.com\x1f1794645000\x1f2026-11|5|14\n\n 2 files changed, 10 insertions(+), 2 deletions(-)\n\
                    \x1eZhou\x1fzhou@example.com\x1f1789000000\x1f2026-09|1|09\n\n 1 file changed, 3 deletions(-)\n\
                    \x1eLin Xia\x1fLIN@example.com\x1f1789100000\x1f2026-09|7|23\n\n 1 file changed, 1 insertion(+)\n";
-        let c = parse(out, None);
+        let c = parse(out, None, false);
         assert_eq!((c.commits, c.added, c.deleted), (3, 11, 5));
         assert_eq!(c.authors.len(), 2);
         assert_eq!((c.authors[0].name.as_str(), c.authors[0].commits, c.authors[0].added), ("Lin Xia", 2, 11));
@@ -199,12 +237,49 @@ mod tests {
         git(&["commit", "-qm", "one"]);
         std::fs::write(p.join("f.txt"), "1\n3\n4\n5\n").unwrap();
         git(&["commit", "-qam", "two"]);
-        let c = contributions(p, None).unwrap();
+        let c = contributions(p, None, false).unwrap();
         assert_eq!((c.commits, c.added, c.deleted, c.authors.len()), (2, 5, 1, 1));
         assert_eq!(c.months.len(), 1);
         assert_eq!(c.heat.iter().flatten().sum::<u32>(), 2);
         // A range that starts after both commits
-        assert_eq!(contributions(p, Some(i64::from(i32::MAX))).unwrap().commits, 0);
+        assert_eq!(contributions(p, Some(i64::from(i32::MAX)), false).unwrap().commits, 0);
+    }
+
+    #[test]
+    fn leaves_out_generated_files_unless_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git").args(args).current_dir(p).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap().status.success();
+            assert!(ok, "{args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "A"]);
+        git(&["config", "user.email", "a@example.com"]);
+        std::fs::create_dir(p.join("web")).unwrap();
+        std::fs::write(p.join("main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(p.join("Cargo.lock"), "x\n".repeat(500)).unwrap();
+        std::fs::write(p.join("web/app.min.js"), "y\n".repeat(100)).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "one"]);
+        // A commit that only touches the lockfile still counts as a commit
+        std::fs::write(p.join("Cargo.lock"), "z\n".repeat(10)).unwrap();
+        git(&["commit", "-qam", "deps"]);
+        let c = contributions(p, None, false).unwrap();
+        assert_eq!((c.commits, c.added, c.deleted, c.skipped), (2, 1, 0, 600 + 510));
+        assert_eq!(c.authors[0].added, 1);
+        let all = contributions(p, None, true).unwrap();
+        assert_eq!((all.commits, all.added, all.deleted, all.skipped), (2, 611, 500, 0));
+    }
+
+    #[test]
+    fn generated_names() {
+        for g in ["Cargo.lock", "web/pnpm-lock.yaml", "a/{old => new}/yarn.lock", "x.txt => go.sum", "dist/app.min.js"] {
+            assert!(is_generated(g), "{g}");
+        }
+        for n in ["src/lock.rs", "Cargo.toml", "app.js", "a/{yarn.lock => notes.md}"] {
+            assert!(!is_generated(n), "{n}");
+        }
     }
 
     #[test]
@@ -224,10 +299,10 @@ mod tests {
         git(&["commit", "-qm", "old"], &[("GIT_AUTHOR_DATE", "@1000000000 +0000"), ("GIT_COMMITTER_DATE", "@2000000000 +0000")]);
         std::fs::write(p.join("f.txt"), "1\n2\n").unwrap();
         git(&["commit", "-qam", "new"], &[("GIT_AUTHOR_DATE", "@2000000000 +0000"), ("GIT_COMMITTER_DATE", "@2000000000 +0000")]);
-        let c = contributions(p, Some(1_900_000_000)).unwrap();
+        let c = contributions(p, Some(1_900_000_000), false).unwrap();
         assert_eq!(c.commits, 1);
         assert_eq!(c.months.len(), 1);
         assert_eq!(c.authors[0].first, 2_000_000_000);
-        assert_eq!(contributions(p, None).unwrap().commits, 2);
+        assert_eq!(contributions(p, None, false).unwrap().commits, 2);
     }
 }

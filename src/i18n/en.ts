@@ -1899,6 +1899,8 @@ export const en: Record<string, string> = {
   "这段时间当前分支上没有提交": "No commits on the current branch in this period",
   "每月提交数": "Commits per month",
   "什么时候提交": "When commits are made",
+  "改动行数包括锁文件和压缩过的文件（pnpm-lock.yaml、Cargo.lock、*.min.js 等）": "Count lines in lockfiles and minified files too (pnpm-lock.yaml, Cargo.lock, *.min.js…)",
+  "这次没算 {0} 行": "{0} lines left out",
   "只算当前分支的历史，不含合并提交；作者按 .mailmap 合并；时间按作者自己的时区。": "Counts the current branch's history without merge commits; authors are grouped using .mailmap; times are in each author's own time zone.",
   "{0}：{1} 个提交": "{0}: {1} commits",
   "+{0} −{1} 行": "+{0} −{1} lines",

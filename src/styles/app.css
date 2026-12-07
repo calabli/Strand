@@ -1397,6 +1397,7 @@ mark.find.find-cur { outline: 2px solid var(--accent); outline-offset: 0; }
 .stats-num { font-size: 22px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .stats-empty { margin: 24px 0; }
 .stats-note { margin-top: 18px; }
+.stats-note.check { display: flex; align-items: center; gap: 6px; margin-top: 6px; cursor: pointer; }
 .stats-chart { width: 100%; height: auto; display: block; }
 .stats-chart .grid { stroke: var(--line); stroke-width: 1; }
 .stats-chart .axis { stroke: var(--line2); stroke-width: 1; }
