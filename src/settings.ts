@@ -78,15 +78,25 @@ export const DEFAULTS: Settings = { theme: "auto", autoFetch: true, fetchMinutes
 const KEY = "strand.settings";
 const listeners = new Set<() => void>();
 
-function load(): Settings {
+/** Settings from saved JSON text, filled in with the defaults */
+function parse(text: string | null): Settings {
   try {
-    const saved = JSON.parse(localStorage.getItem(KEY) ?? "{}");
+    const saved = JSON.parse(text ?? "{}");
+    if (!saved || typeof saved !== "object" || Array.isArray(saved)) return { ...DEFAULTS };
     // Before 0.1.12 startup was one switch, reopenLast: on reopened every window, off showed the welcome page
-    if (saved && typeof saved === "object" && "reopenLast" in saved) {
+    if ("reopenLast" in saved) {
       if (!("startup" in saved)) saved.startup = saved.reopenLast === false ? "welcome" : "windows";
       delete saved.reopenLast;
     }
     return { ...DEFAULTS, ...saved };
+  } catch {
+    return { ...DEFAULTS };
+  }
+}
+
+function load(): Settings {
+  try {
+    return parse(localStorage.getItem(KEY));
   } catch {
     return { ...DEFAULTS };
   }
@@ -98,11 +108,13 @@ export const settings = (): Settings => current;
 
 export function setSettings(patch: Partial<Settings>) {
   current = { ...current, ...patch };
+  const json = JSON.stringify(current);
   try {
-    localStorage.setItem(KEY, JSON.stringify(current));
+    localStorage.setItem(KEY, json);
   } catch {
     /* Can't save: valid for this session only */
   }
+  void saveShared(json);
   applyTheme();
   listeners.forEach((f) => f());
 }
@@ -113,14 +125,61 @@ export function onSettings(f: () => void): () => void {
   return () => listeners.delete(f);
 }
 
-// Another window changed the settings: take them over, so theme, zoom and the rest stay the same in every window
+// ---------- Sharing between windows ----------
+// Every window is its own process, so the WebView's storage events never reach the others. The shell keeps a shared
+// settings file: each change is written there, and a window reads it back when it gains focus or becomes visible, so
+// switching to another window brings it up to date (theme, zoom and the rest re-apply through the listeners).
+
+const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+/** The shared JSON this window last wrote or took over, so reading it back again changes nothing */
+let sharedSeen: string | null = null;
+
+async function saveShared(json: string) {
+  if (!inTauri) return;
+  sharedSeen = json;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("settings_shared_set", { json });
+  } catch {
+    /* Other windows just won't see this change until they restart */
+  }
+}
+
+/** Take over settings another window saved since this one last looked */
+async function syncShared() {
+  if (!inTauri) return;
+  let text: string | null = null;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    text = await invoke<string | null>("settings_shared_get");
+  } catch {
+    return;
+  }
+  if (text === null) {
+    // Nothing shared yet (first run of a version with sharing): start it from this window's settings
+    void saveShared(JSON.stringify(current));
+    return;
+  }
+  if (text === sharedSeen) return;
+  sharedSeen = text;
+  const next = parse(text);
+  if (JSON.stringify(next) === JSON.stringify(current)) return;
+  current = next;
+  try {
+    localStorage.setItem(KEY, JSON.stringify(current));
+  } catch {
+    /* Valid for this session only */
+  }
+  applyTheme();
+  listeners.forEach((f) => f());
+}
+
 if (typeof window !== "undefined") {
-  window.addEventListener("storage", (e) => {
-    if (e.key !== KEY) return;
-    current = load();
-    applyTheme();
-    listeners.forEach((f) => f());
+  window.addEventListener("focus", () => void syncShared());
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") void syncShared();
   });
+  void syncShared();
 }
 
 export function useSettings(): Settings {

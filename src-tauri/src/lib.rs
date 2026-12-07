@@ -1423,6 +1423,37 @@ async fn file_textconv(state: State<'_, AppState>, path: String, rev: Option<Str
         .map_err(|e| CoreError::git("后台任务异常结束", e))?
 }
 
+/// The settings every window shares: `settings.json` in the app data folder (`settings-dev.json` for debug builds, so
+/// test runs don't change an installed copy's). Each window is its own process, so the WebView's storage events don't
+/// reach the others; a window writes here on every change and reads it back when it gains focus.
+fn shared_settings_file(app: &AppHandle) -> CmdResult<std::path::PathBuf> {
+    let name = if cfg!(debug_assertions) { "settings-dev.json" } else { "settings.json" };
+    app.path().app_data_dir().map(|d| d.join(name)).map_err(|e| CoreError::git("找不到应用数据文件夹", e))
+}
+
+/// The shared settings as JSON text, or nothing before any window has written them
+#[tauri::command]
+fn settings_shared_get(app: AppHandle) -> Option<String> {
+    let text = std::fs::read_to_string(shared_settings_file(&app).ok()?).ok()?;
+    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text).ok().map(|_| text)
+}
+
+/// Save the shared settings (a JSON object, at most 256 KB), written to a temporary file and renamed into place so a
+/// window reading at the same moment never sees half a file
+#[tauri::command]
+fn settings_shared_set(app: AppHandle, json: String) -> CmdResult<()> {
+    if json.len() > 256 << 10 || serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&json).is_err() {
+        return Err(CoreError::new(ErrorCode::InvalidRange, "设置的格式不对"));
+    }
+    let file = shared_settings_file(&app)?;
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| CoreError::git("保存设置失败", e))?;
+    }
+    let tmp = file.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, json).map_err(|e| CoreError::git("保存设置失败", e))?;
+    std::fs::rename(&tmp, &file).map_err(|e| CoreError::git("保存设置失败", e))
+}
+
 /// Where preview plugins live: the app's data folder, `plugins/<id>/`
 fn plugins_dir(app: &AppHandle) -> CmdResult<std::path::PathBuf> {
     app.path().app_data_dir().map(|d| d.join("plugins")).map_err(|e| CoreError::git("找不到应用数据文件夹", e))
@@ -2337,6 +2368,8 @@ pub fn run(adopted: Option<u128>) {
             branch_set_upstream,
             file_reveal,
             file_textconv,
+            settings_shared_get,
+            settings_shared_set,
             preview_plugins,
             preview_plugin_sample,
             preview_plugins_open,
