@@ -176,8 +176,12 @@ fn watcher_reports_scopes() {
         all
     };
 
+    // Events from creating the repository can arrive late (FSEvents on a slow CI machine): drop them first
+    let _ = collect(&rx);
+
     write(&p, "target/out.log", "被忽略的文件不应触发\n");
-    assert!(collect(&rx).is_empty(), "忽略的文件触发了刷新");
+    let s = collect(&rx);
+    assert!(s.is_empty(), "忽略的文件触发了刷新：{s:?}");
 
     write(&p, "README.md", "改了\n");
     assert!(collect(&rx).contains(&ChangeScope::Status));
@@ -222,6 +226,9 @@ fn watcher_follows_linked_worktree() {
         }
         all
     };
+
+    // Events from setting up the repositories can arrive late (FSEvents on a slow CI machine): drop them first
+    let _ = collect(&rx);
 
     // A checkout touches no files here, only this worktree's HEAD in its own git dir
     git(&wt, &["checkout", "-q", "-b", "other"]);
