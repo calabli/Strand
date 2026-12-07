@@ -1,7 +1,8 @@
 // App settings and recently opened repositories. Stored in the UI's local storage on this machine, per user, not per repository.
-// The language is stored separately in i18n (switching it reloads the window).
+// The language is stored separately in i18n. All three (settings, language, shortcuts) are shared between windows (shared.ts).
 
 import { useEffect, useState } from "react";
+import { publish, share } from "./shared";
 
 export type MarkdownMode = "inline" | "split" | "source";
 
@@ -114,7 +115,7 @@ export function setSettings(patch: Partial<Settings>) {
   } catch {
     /* Can't save: valid for this session only */
   }
-  void saveShared(json);
+  publish(KEY);
   applyTheme();
   listeners.forEach((f) => f());
 }
@@ -125,62 +126,21 @@ export function onSettings(f: () => void): () => void {
   return () => listeners.delete(f);
 }
 
-// ---------- Sharing between windows ----------
-// Every window is its own process, so the WebView's storage events never reach the others. The shell keeps a shared
-// settings file: each change is written there, and a window reads it back when it gains focus or becomes visible, so
-// switching to another window brings it up to date (theme, zoom and the rest re-apply through the listeners).
-
-const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-/** The shared JSON this window last wrote or took over, so reading it back again changes nothing */
-let sharedSeen: string | null = null;
-
-async function saveShared(json: string) {
-  if (!inTauri) return;
-  sharedSeen = json;
-  try {
-    const { invoke } = await import("@tauri-apps/api/core");
-    await invoke("settings_shared_set", { json });
-  } catch {
-    /* Other windows just won't see this change until they restart */
-  }
-}
-
-/** Take over settings another window saved since this one last looked */
-async function syncShared() {
-  if (!inTauri) return;
-  let text: string | null = null;
-  try {
-    const { invoke } = await import("@tauri-apps/api/core");
-    text = await invoke<string | null>("settings_shared_get");
-  } catch {
-    return;
-  }
-  if (text === null) {
-    // Nothing shared yet (first run of a version with sharing): start it from this window's settings
-    void saveShared(JSON.stringify(current));
-    return;
-  }
-  if (text === sharedSeen) return;
-  sharedSeen = text;
-  const next = parse(text);
-  if (JSON.stringify(next) === JSON.stringify(current)) return;
-  current = next;
-  try {
-    localStorage.setItem(KEY, JSON.stringify(current));
-  } catch {
-    /* Valid for this session only */
-  }
-  applyTheme();
-  listeners.forEach((f) => f());
-}
-
-if (typeof window !== "undefined") {
-  window.addEventListener("focus", () => void syncShared());
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") void syncShared();
-  });
-  void syncShared();
-}
+// Shared with the other windows (shared.ts): theme, zoom and the rest re-apply through the listeners
+share(
+  KEY,
+  () => JSON.stringify(current),
+  (v) => {
+    current = parse(v);
+    try {
+      localStorage.setItem(KEY, JSON.stringify(current));
+    } catch {
+      /* Valid for this session only */
+    }
+    applyTheme();
+    listeners.forEach((f) => f());
+  },
+);
 
 export function useSettings(): Settings {
   const [s, set] = useState(current);

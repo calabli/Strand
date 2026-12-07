@@ -1425,33 +1425,75 @@ async fn file_textconv(state: State<'_, AppState>, path: String, rev: Option<Str
 
 /// The settings every window shares: `settings.json` in the app data folder (`settings-dev.json` for debug builds, so
 /// test runs don't change an installed copy's). Each window is its own process, so the WebView's storage events don't
-/// reach the others; a window writes here on every change and reads it back when it gains focus.
+/// reach the others. The file mirrors a few UI storage keys (`strand.settings`, `strand.lang`, `strand.keys`) as a
+/// JSON object of strings; a window writes its key on every change, and every process watches the file and tells its
+/// window when it changes ([`setup_shared_watch`]).
 fn shared_settings_file(app: &AppHandle) -> CmdResult<std::path::PathBuf> {
     let name = if cfg!(debug_assertions) { "settings-dev.json" } else { "settings.json" };
     app.path().app_data_dir().map(|d| d.join(name)).map_err(|e| CoreError::git("找不到应用数据文件夹", e))
 }
 
-/// The shared settings as JSON text, or nothing before any window has written them
-#[tauri::command]
-fn settings_shared_get(app: AppHandle) -> Option<String> {
-    let text = std::fs::read_to_string(shared_settings_file(&app).ok()?).ok()?;
-    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text).ok().map(|_| text)
+/// The shared keys and their values. 0.1.16 stored the settings object itself, without keys: read as `strand.settings`.
+fn read_shared(file: &std::path::Path) -> std::collections::BTreeMap<String, String> {
+    let Ok(text) = std::fs::read_to_string(file) else { return Default::default() };
+    let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text) else { return Default::default() };
+    if !map.is_empty() && !map.keys().any(|k| k.starts_with("strand.")) {
+        return [("strand.settings".to_string(), text)].into();
+    }
+    map.into_iter().filter_map(|(k, v)| Some((k, v.as_str()?.to_string()))).collect()
 }
 
-/// Save the shared settings (a JSON object, at most 256 KB), written to a temporary file and renamed into place so a
-/// window reading at the same moment never sees half a file
+/// The shared keys, or nothing before any window has written them
 #[tauri::command]
-fn settings_shared_set(app: AppHandle, json: String) -> CmdResult<()> {
-    if json.len() > 256 << 10 || serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&json).is_err() {
+fn settings_shared_get(app: AppHandle) -> Option<std::collections::BTreeMap<String, String>> {
+    let map = read_shared(&shared_settings_file(&app).ok()?);
+    (!map.is_empty()).then_some(map)
+}
+
+/// Save one shared key (a `strand.` storage key, at most 128 KB), keeping the others. Written to a temporary file and
+/// renamed into place, so a window reading at the same moment never sees half a file.
+#[tauri::command]
+fn settings_shared_set(app: AppHandle, key: String, value: String) -> CmdResult<()> {
+    if !key.starts_with("strand.") || key.len() > 64 || value.len() > 128 << 10 {
         return Err(CoreError::new(ErrorCode::InvalidRange, "设置的格式不对"));
     }
     let file = shared_settings_file(&app)?;
+    let mut map = read_shared(&file);
+    if map.get(&key) == Some(&value) {
+        return Ok(());
+    }
+    map.insert(key, value);
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir).map_err(|e| CoreError::git("保存设置失败", e))?;
     }
+    let json = serde_json::to_string(&map).map_err(|e| CoreError::git("保存设置失败", e))?;
     let tmp = file.with_extension(format!("json.{}.tmp", std::process::id()));
     std::fs::write(&tmp, json).map_err(|e| CoreError::git("保存设置失败", e))?;
     std::fs::rename(&tmp, &file).map_err(|e| CoreError::git("保存设置失败", e))
+}
+
+/// Kept alive for the life of the process
+struct SharedWatch(#[allow(dead_code)] Mutex<notify::RecommendedWatcher>);
+
+/// Tell this process's windows ("shared-settings") whenever the shared settings file changes, so a window in the
+/// background follows another window's change right away. Without a watcher, windows still catch up on focus.
+fn setup_shared_watch(app: &AppHandle) {
+    let Ok(file) = shared_settings_file(app) else { return };
+    let (Some(dir), Some(name)) = (file.parent().map(|d| d.to_path_buf()), file.file_name().map(|n| n.to_os_string())) else { return };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let handle = app.clone();
+    let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if res.is_ok_and(|ev| ev.paths.iter().any(|p| p.file_name() == Some(name.as_os_str()))) {
+            let _ = handle.emit("shared-settings", ());
+        }
+    });
+    let Ok(mut w) = watcher else { return };
+    use notify::Watcher;
+    if w.watch(&dir, notify::RecursiveMode::NonRecursive).is_ok() {
+        app.manage(SharedWatch(Mutex::new(w)));
+    }
 }
 
 /// Where preview plugins live: the app's data folder, `plugins/<id>/`
@@ -2230,6 +2272,7 @@ pub fn run(adopted: Option<u128>) {
             setup_askpass(app.handle().clone());
             setup_console(app.handle().clone());
             setup_menu(app.handle())?;
+            setup_shared_watch(app.handle());
             WindowSession::start(app.handle());
             if let Some(ms) = adopted {
                 strand_core::console::note(&format!("从访达启动：使用登录 shell 的 PATH（读取用了 {ms} ms）"));

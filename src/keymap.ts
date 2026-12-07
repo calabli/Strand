@@ -4,6 +4,7 @@
 
 import { useEffect, useState } from "react";
 import { t } from "./i18n";
+import { publish, share } from "./shared";
 
 export type ActionId =
   | "palette"
@@ -85,24 +86,39 @@ export function setCombo(id: ActionId, combo: string | null) {
   const next = { ...overrides };
   if (combo === null || combo === ACTIONS.find((a) => a.id === id)!.def) delete next[id];
   else next[id] = combo;
+  store(next);
+  publish(KEY);
+}
+
+export function resetAll() {
+  store({});
+  publish(KEY);
+}
+
+function store(next: Partial<Record<ActionId, string>>) {
   overrides = next;
   try {
-    localStorage.setItem(KEY, JSON.stringify(next));
+    if (Object.keys(next).length) localStorage.setItem(KEY, JSON.stringify(next));
+    else localStorage.removeItem(KEY);
   } catch {
     /* Only for this session */
   }
   listeners.forEach((f) => f());
 }
 
-export function resetAll() {
-  overrides = {};
-  try {
-    localStorage.removeItem(KEY);
-  } catch {
-    /* nothing */
-  }
-  listeners.forEach((f) => f());
-}
+// The other windows use the same shortcuts (shared.ts)
+share(
+  KEY,
+  () => JSON.stringify(overrides),
+  (v) => {
+    try {
+      const o = JSON.parse(v);
+      store(o && typeof o === "object" && !Array.isArray(o) ? o : {});
+    } catch {
+      /* Not ours: keep this window's */
+    }
+  },
+);
 
 /** Re-render when shortcuts change */
 export function useKeymap(): Partial<Record<ActionId, string>> {

@@ -9,6 +9,7 @@
 
 import { useEffect, useState } from "react";
 import { en } from "./en";
+import { publish, share } from "../shared";
 
 export type Lang = "zh" | "en";
 export type LangSetting = Lang | "auto";
@@ -56,6 +57,11 @@ export function useLang(): Lang {
 
 /** Save the language setting and switch in place (no window reload) */
 export function setLang(v: LangSetting) {
+  switchTo(v);
+  publish(KEY);
+}
+
+function switchTo(v: LangSetting) {
   try {
     if (v === "auto") localStorage.removeItem(KEY);
     else localStorage.setItem(KEY, v);
@@ -67,6 +73,13 @@ export function setLang(v: LangSetting) {
   markDoc();
   listeners.forEach((f) => f());
 }
+
+// The other windows switch too (shared.ts)
+share(
+  KEY,
+  () => setting,
+  (v) => switchTo(v === "zh" || v === "en" ? v : "auto"),
+);
 
 /**
  * Module-level tables that need translating (e.g. status names, option lists): translated with the current language on every read, so reads after switching get the new one.
