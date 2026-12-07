@@ -133,6 +133,16 @@ fn read_line_capped(r: &mut BufReader<TcpStream>, max_bytes: usize, deadline: In
     (!out.is_empty()).then(|| String::from_utf8_lossy(&out).into_owned())
 }
 
+/// Whether to hide what the user types. Masked by default; shown for prompts that clearly ask for a username or a
+/// yes/no answer (ssh's "Are you sure you want to continue connecting (yes/no/[fingerprint])?"), unless they also
+/// mention a secret.
+fn is_secret_prompt(prompt: &str) -> bool {
+    let lower = prompt.to_lowercase();
+    let mentions_secret = ["password", "passphrase", "token", "pin", "secret"].iter().any(|k| lower.contains(k));
+    let plain = ["username", "user name", "login", "yes/no", "(yes", "continue connecting"].iter().any(|k| lower.contains(k));
+    mentions_secret || !plain
+}
+
 fn ct_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     if a.len() != b.len() {
@@ -192,11 +202,7 @@ pub(crate) fn serve(cmd: &mut Command, cancel: &Cancel, last: Arc<Mutex<Instant>
             }
             let Some(prompt) = read_line_capped(&mut r, 4096, deadline) else { continue };
             let prompt = prompt.trim_end().to_string();
-            let lower = prompt.to_lowercase();
-            // Mask by default unless the prompt clearly asks for a username/login
-            let is_user = ["username", "user name", "login"].iter().any(|k| lower.contains(k))
-                && !["password", "passphrase", "token", "pin", "secret"].iter().any(|k| lower.contains(k));
-            let secret = !is_user;
+            let secret = is_secret_prompt(&prompt);
             waiting2.store(true, Ordering::SeqCst);
             let answer = if refused2.load(Ordering::SeqCst) || stop2.load(Ordering::SeqCst) {
                 None
@@ -239,6 +245,17 @@ fn random_token() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masks_secrets_but_not_usernames_or_yes_no() {
+        assert!(is_secret_prompt("Password for 'https://lin@github.com': "));
+        assert!(is_secret_prompt("Enter passphrase for key '/Users/lin/.ssh/id_ed25519': "));
+        assert!(is_secret_prompt("Something unexpected: "));
+        assert!(!is_secret_prompt("Username for 'https://github.com': "));
+        assert!(!is_secret_prompt("Are you sure you want to continue connecting (yes/no/[fingerprint])? "));
+        // A username prompt that also mentions a token is still masked
+        assert!(is_secret_prompt("Username or token: "));
+    }
 
     #[test]
     fn without_prompt_nests_and_recovers_from_panic() {

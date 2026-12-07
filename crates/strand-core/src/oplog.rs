@@ -157,6 +157,10 @@ struct Pending {
     before: Snapshot,
     #[serde(default)]
     scope: OpScope,
+    /// Other operations done while stopped mid merge or rebase (e.g. creating a branch): they aren't entries of their
+    /// own, and undoing this one reverts them too, so its label names them
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    also: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -317,36 +321,57 @@ impl Session {
     /// Run a write operation recorded in the log. When the operation fails but the repository is stopped mid merge or rebase (conflicts), record the snapshot from before it started
     /// and write one entry after conflict resolution finishes ([`Session::op_finish_pending`]).
     pub fn run_op<T>(&mut self, label: &str, kind: OpKind, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<(T, Option<OpInfo>)> {
-        let before = self.snapshot()?;
+        let before = match self.snapshot() {
+            Ok(b) => b,
+            Err(e) => return self.run_unrecorded(label, &e, false, f),
+        };
         crate::console::note(label);
         let r = f(self);
         self.invalidate_status_cache();
         let op = self.op_end(label, kind, before);
         let t = r?;
-        Ok((t, op?))
+        Ok((t, recorded(label, op)))
+    }
+
+    /// The snapshot before an operation couldn't be taken (e.g. a tracked file is locked by another program): still do
+    /// the operation, without an undo entry, rather than refusing every write until the file is released
+    fn run_unrecorded<T>(&mut self, label: &str, why: &CoreError, reload: bool, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<(T, Option<OpInfo>)> {
+        crate::console::note(&format!("{label}（拍不了快照，这一步不能撤销：{}）", why.message));
+        let r = f(self);
+        self.invalidate_status_cache();
+        let reloaded = if reload { self.reload() } else { Ok(()) };
+        let t = r?;
+        reloaded?;
+        Ok((t, None))
     }
 
     /// Same as [`Session::run_op`], also recording untracked files and worktrees per `scope` so those can be undone too
     pub fn run_op_scoped<T>(&mut self, label: &str, kind: OpKind, scope: &OpScope, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<(T, Option<OpInfo>)> {
-        let before = self.snapshot_scoped(scope)?;
+        let before = match self.snapshot_scoped(scope) {
+            Ok(b) => b,
+            Err(e) => return self.run_unrecorded(label, &e, false, f),
+        };
         crate::console::note(label);
         let r = f(self);
         self.invalidate_status_cache();
         let op = self.op_end_scoped(label, kind, before, scope);
         let t = r?;
-        Ok((t, op?))
+        Ok((t, recorded(label, op)))
     }
 
     /// Same as [`Session::run_op`], then re-read the log (the UI needs to refresh). The after snapshot and the re-read run at the same time,
     /// saving one of their durations (spec §15). The log is re-read whether or not the operation succeeds.
     pub fn run_op_reload<T>(&mut self, label: &str, kind: OpKind, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<(T, Option<OpInfo>)> {
-        let before = self.snapshot()?;
+        let before = match self.snapshot() {
+            Ok(b) => b,
+            Err(e) => return self.run_unrecorded(label, &e, true, f),
+        };
         crate::console::note(label);
         let r = f(self);
         self.invalidate_status_cache();
         let op = self.op_end_reload(label, kind, before);
         let t = r?;
-        Ok((t, op?))
+        Ok((t, recorded(label, op)))
     }
 
     fn op_end_reload(&mut self, label: &str, kind: OpKind, before: Snapshot) -> Result<Option<OpInfo>> {
@@ -396,11 +421,15 @@ impl Session {
     fn op_end_scoped(&mut self, label: &str, kind: OpKind, before: Snapshot, scope: &OpScope) -> Result<Option<OpInfo>> {
         if self.state()?.state != RepoMode::Normal {
             // Never overwrite an already-recorded pre-conflict snapshot when secondary ops (e.g. create branch/tag) run mid-conflict
-            let f = self.oplog_file()?;
-            if f.pending.is_none() {
-                f.pending = Some(Pending { label: label.to_string(), kind, before, scope: scope.clone() });
-                self.oplog_save()?;
+            if self.oplog_file()?.pending.is_none() {
+                self.oplog_file()?.pending = Some(Pending { label: label.to_string(), kind, before, scope: scope.clone(), also: Vec::new() });
+            } else if self.snapshot_scoped(scope).is_ok_and(|after| after != before) {
+                // A later operation that changed something: undoing the stopped one will revert it too, so say so
+                if let Some(p) = self.oplog_file()?.pending.as_mut() {
+                    p.also.push(label.to_string());
+                }
             }
+            self.oplog_save()?;
             return Ok(None);
         }
         // A merge that stopped on conflicts and was later aborted elsewhere: its recorded before snapshot is no longer useful
@@ -432,7 +461,8 @@ impl Session {
             self.oplog_save()?;
             return Ok(None);
         }
-        self.op_push(&p.label, p.kind, p.before, after, true).map(Some)
+        let label = if p.also.is_empty() { p.label } else { format!("{}（含冲突期间的：{}）", p.label, p.also.join("、")) };
+        self.op_push(&label, p.kind, p.before, after, true).map(Some)
     }
 
     /// The merge or rebase was aborted: the repository is back to before it started; no entry
@@ -670,23 +700,23 @@ impl Session {
             }
         }
         let root = self.path();
+        // Content only; symlinks and file modes are left to the full check on undo. Files to compare are collected first
+        // so the ones needing Git's clean filters are hashed in one batch
+        let mut compare: Vec<(String, git2::Oid)> = Vec::new();
         for (p, want) in changes(&repo, &e.before.worktree, &a.worktree) {
-            // Submodule gitlinks (0o160000) aren't regular files managed by oplog worktree snapshots
-            if matches!(want, Some((_, 0o160000))) {
-                continue;
-            }
-            let full = root.join(&p);
-            // Content only; symlinks and file modes are left to the full check on undo
-            let same = match want {
-                Some((id, mode)) if mode != 0o120000 => worktree_matches_blob(&repo, root, &p, &full, id),
-                Some(_) => true,
-                None => !full.exists() || full.is_dir(),
-            };
-            if !same {
-                return Some(format!("{p} 在别处被修改过"));
+            match want {
+                // Submodule gitlinks (0o160000) aren't regular files managed by oplog worktree snapshots
+                Some((_, 0o160000 | 0o120000)) => {}
+                Some((id, _)) => compare.push((p, id)),
+                None => {
+                    let full = root.join(&p);
+                    if full.exists() && !full.is_dir() {
+                        return Some(format!("{p} 在别处被修改过"));
+                    }
+                }
             }
         }
-        None
+        worktree_mismatches(&repo, root, &compare).into_iter().next().map(|p| format!("{p} 在别处被修改过"))
     }
 
     /// Undo. With `to` empty undo the latest step, otherwise undo up to and including this entry.
@@ -968,6 +998,15 @@ fn conflict_commits(repo: &git2::Repository, tree: &str) -> Vec<String> {
     out
 }
 
+/// The operation itself succeeded: failing to record it (the after snapshot, saving the log) only costs its undo entry,
+/// so report that in the console instead of turning a finished write into an error
+fn recorded(label: &str, op: Result<Option<OpInfo>>) -> Option<OpInfo> {
+    op.unwrap_or_else(|e| {
+        crate::console::note(&format!("{label}（没能记进操作日志，这一步不能撤销：{}）", e.message));
+        None
+    })
+}
+
 fn delete_keep_refs(repo: &git2::Repository, id: u64) {
     let exact = format!("{KEEP_PREFIX}{id}");
     let prefix = format!("{KEEP_PREFIX}{id}-");
@@ -986,27 +1025,47 @@ fn delete_keep_refs(repo: &git2::Repository, id: u64) {
     }
 }
 
-/// Whether the on-disk worktree file matches the stored Git blob `id`, accounting for `core.autocrlf`, `.gitattributes` clean filters, and Git LFS.
-fn worktree_matches_blob(repo: &git2::Repository, root: &Path, rel: &str, full: &Path, id: git2::Oid) -> bool {
-    let Ok(raw) = std::fs::read(full) else { return false };
-    // Fast path: raw bytes match the blob directly (common case on Unix and LF files)
-    if git2::Oid::hash_object(git2::ObjectType::Blob, &raw).ok() == Some(id) {
-        return true;
+/// Which of these worktree files don't match their Git blob, accounting for `core.autocrlf`, `.gitattributes` clean
+/// filters and Git LFS. Raw bytes and LFS pointers are checked here; the rest (on Windows with autocrlf, every text
+/// file) go through Git's clean filters in one `git hash-object --stdin-paths` call, not one process per file.
+fn worktree_mismatches(repo: &git2::Repository, root: &Path, files: &[(String, git2::Oid)]) -> Vec<String> {
+    let mut bad = Vec::new();
+    let mut filtered: Vec<&(String, git2::Oid)> = Vec::new();
+    for item @ (rel, id) in files {
+        let Ok(raw) = std::fs::read(root.join(rel)) else {
+            bad.push(rel.clone());
+            continue;
+        };
+        // Fast path: raw bytes match the blob directly (common case on Unix and LF files)
+        if git2::Oid::hash_object(git2::ObjectType::Blob, &raw).ok() == Some(*id) {
+            continue;
+        }
+        // LFS pointer stored in tree while real content is on disk
+        if let Ok(blob) = repo.find_blob(*id)
+            && let Some(ptr) = crate::lfs::parse_pointer(blob.content())
+            && ptr.size as usize == raw.len()
+            && crate::lfs::resolve_bytes(repo, blob.content().to_vec()) == raw
+        {
+            continue;
+        }
+        // One path per line on stdin: a name containing a line break can't be passed, so it counts as changed
+        if rel.contains(['\n', '\r']) {
+            bad.push(rel.clone());
+        } else {
+            filtered.push(item);
+        }
     }
-    // LFS pointer stored in tree while real content is on disk
-    if let Ok(blob) = repo.find_blob(id)
-        && let Some(ptr) = crate::lfs::parse_pointer(blob.content())
-        && crate::lfs::resolve_bytes(repo, blob.content().to_vec()) == raw
-        && ptr.size as usize == raw.len()
-    {
-        return true;
+    if !filtered.is_empty() {
+        let input: String = filtered.iter().map(|(rel, _)| format!("{rel}\n")).collect();
+        let hashed = crate::git_cli::run_bytes(root, &["hash-object", "--stdin-paths"], Some(input.as_bytes()), &[]).unwrap_or_default();
+        let mut lines = hashed.lines();
+        for (rel, id) in filtered {
+            if lines.next().and_then(|l| git2::Oid::from_str(l.trim()).ok()) != Some(*id) {
+                bad.push(rel.clone());
+            }
+        }
     }
-    // Slow path (Windows core.autocrlf=true or .gitattributes clean filters): hash through Git's clean filter
-    let path_arg = format!("--path={rel}");
-    crate::git_cli::run_bytes(root, &["hash-object", "--stdin", &path_arg], Some(&raw), &[])
-        .ok()
-        .and_then(|s| git2::Oid::from_str(s.trim()).ok())
-        == Some(id)
+    bad
 }
 
 /// The expensive parts of a snapshot: the index tree and the worktree tree. They're independent, so they're computed on two threads (spec §15: writes finish within 500 ms on large repositories)
@@ -1248,20 +1307,18 @@ fn check(repo: &git2::Repository, from: &Side, to: &Side, cur: &Snapshot) -> std
     // A file to be written is currently untracked (not tracked on either side) with different content; overwriting would lose data
     if let Some(root) = repo.workdir() {
         let tracked_now = tree_of(repo, &cur.worktree);
+        let mut compare: Vec<(String, git2::Oid)> = Vec::new();
         for (p, target) in &worktree {
             let Some((blob, mode)) = target else { continue };
             if *mode == 0o160000 {
                 continue;
             }
-            let on_disk = root.join(p);
             let tracked = tracked_now.as_ref().is_some_and(|t| t.get_path(Path::new(p)).is_ok());
-            if !tracked
-                && on_disk.is_file()
-                && !worktree_matches_blob(repo, root, p, &on_disk, *blob)
-            {
-                bad.push(p.clone());
+            if !tracked && root.join(p).is_file() {
+                compare.push((p.clone(), *blob));
             }
         }
+        bad.extend(worktree_mismatches(repo, root, &compare));
     }
     bad.sort();
     bad.dedup();

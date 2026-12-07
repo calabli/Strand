@@ -223,9 +223,26 @@ pub fn history_at(dir: &std::path::Path, path: &str) -> Result<FileHistory> {
             cur = v.old_path.clone().unwrap_or_else(|| v.path.clone());
         }
     }
+    // With `-m` git diffs a merge against every parent and leaves out parents with no change, so the record kept for a
+    // merge is against its second parent whenever the first parent already had this version of the file. Such a merge
+    // didn't change the file on this line of history: drop it (the change shows on the commit that made it)
+    if let Ok(repo) = git2::Repository::open(dir) {
+        versions.retain(|v| v.commit.parents.len() < 2 || !same_as_first_parent(&repo, v));
+    }
     let truncated = versions.len() > MAX_VERSIONS;
     versions.truncate(MAX_VERSIONS);
     Ok(FileHistory { versions, truncated })
+}
+
+/// The merge `v` has the same file (by blob id) as its first parent had at the path before any rename
+fn same_as_first_parent(repo: &git2::Repository, v: &FileVersion) -> bool {
+    let blob_at = |rev: &str, path: &str| -> Option<git2::Oid> {
+        let commit = repo.find_commit(git2::Oid::from_str(rev).ok()?).ok()?;
+        commit.tree().ok()?.get_path(std::path::Path::new(path)).ok().map(|e| e.id())
+    };
+    let Some(first) = v.commit.parents.first() else { return false };
+    let here = blob_at(&v.commit.id, &v.path);
+    here.is_some() && here == blob_at(first, v.old_path.as_deref().unwrap_or(&v.path))
 }
 
 /// Parse the output of `git log --format=%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s --raw --numstat -z`

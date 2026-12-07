@@ -292,7 +292,8 @@ fn pending_op_not_overwritten_during_conflict() {
     git(p, &["add", "a.txt"]);
     s.merge_finish().unwrap();
     let op = s.op_finish_pending().unwrap().expect("pending merge op must survive secondary ops");
-    assert_eq!(op.label, "把 side 合并到 main");
+    // Undoing the merge also deletes tmp (created mid-conflict, no entry of its own), so the label says so
+    assert_eq!(op.label, "把 side 合并到 main（含冲突期间的：新建分支 tmp）");
 
     s.oplog_undo(None, false).unwrap();
     assert_eq!(head(p), start);
@@ -339,4 +340,27 @@ fn undo_file_to_directory_replacement() {
     s.oplog_undo(None, false).unwrap();
     assert!(p.join("foo").is_dir());
     assert_eq!(read(p, "foo/bar.txt"), "inside dir\n");
+}
+
+/// When the snapshot before an operation can't be taken (a changed tracked file can't be read), the operation still
+/// runs, just without an undo entry
+#[cfg(unix)]
+#[test]
+fn write_runs_without_undo_when_snapshot_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = repo();
+    let p = d.path();
+    write(p, "a.txt", "a2，改过还读不了\n");
+    std::fs::set_permissions(p.join("a.txt"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let mut s = Session::open(p).unwrap();
+    let dir = p.to_path_buf();
+    let r = s.run_op("写 b", OpKind::Other, move |_| {
+        std::fs::write(dir.join("b.txt"), "b2\n").map_err(|e| strand_core::CoreError::git("写入失败", e))?;
+        Ok(7)
+    });
+    std::fs::set_permissions(p.join("a.txt"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (v, op) = r.expect("the operation must run even though the snapshot failed");
+    assert_eq!(v, 7);
+    assert!(op.is_none(), "no undo entry without a snapshot");
+    assert_eq!(read(p, "b.txt"), "b2\n");
 }

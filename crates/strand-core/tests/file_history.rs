@@ -175,3 +175,37 @@ fn save_worktree_file_stays_inside_through_symlinks() {
     s.save_worktree_file("inner/b.txt", "经过仓库里的链接\n", &before).unwrap();
     assert_eq!(std::fs::read_to_string(p.join("src/b.txt")).unwrap(), "经过仓库里的链接\n");
 }
+
+/// A merge shows in a file's history only when it changed the file on the first-parent line: merging a branch that
+/// never touched the file adds nothing, merging one that changed it shows the merge
+#[test]
+fn history_lists_only_merges_that_change_the_file() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    git(p, &["init", "-q", "-b", "main"]);
+    write(p, "f.txt", "a\n");
+    write(p, "other.txt", "x\n");
+    git(p, &["add", "."]);
+    git(p, &["commit", "-q", "-m", "init"]);
+    // A branch that only touches other.txt, while main changes f.txt
+    git(p, &["switch", "-q", "-c", "side"]);
+    write(p, "other.txt", "x\ny\n");
+    git(p, &["commit", "-q", "-am", "side other"]);
+    git(p, &["switch", "-q", "main"]);
+    write(p, "f.txt", "a\nb\n");
+    git(p, &["commit", "-q", "-am", "main f"]);
+    git(p, &["merge", "-q", "--no-ff", "side", "-m", "merge side"]);
+    // A branch that changes f.txt, merged into main
+    git(p, &["switch", "-q", "-c", "feat"]);
+    write(p, "f.txt", "a\nb\nc\n");
+    git(p, &["commit", "-q", "-am", "feat f"]);
+    git(p, &["switch", "-q", "main"]);
+    write(p, "other.txt", "x\ny\nz\n");
+    git(p, &["commit", "-q", "-am", "main other"]);
+    git(p, &["merge", "-q", "--no-ff", "feat", "-m", "merge feat"]);
+
+    let h = strand_core::file_history::history_at(p, "f.txt").unwrap();
+    let titles: Vec<&str> = h.versions.iter().map(|v| v.commit.title.as_str()).collect();
+    assert_eq!(titles, vec!["merge feat", "feat f", "main f", "init"]);
+    assert!(h.versions.iter().all(|v| v.path == "f.txt"));
+}

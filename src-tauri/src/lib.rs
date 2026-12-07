@@ -628,16 +628,12 @@ where
     task_guard.finish();
     // Keep `_guard` (net_busy) held until post-network unshelve/oplog/reload finishes so concurrent pulls can't race on `pull-shelf`
     let ok = result.is_ok();
-    let (st, op, note) = with_repo(state, move |s| {
+    let old_path = orig_path.clone();
+    let (st, op, note, left_behind) = with_repo(state, move |s| {
         if orig_path != s.path() {
-            // The user switched repositories while the network task was running: finalize pull unshelve/oplog on the original repo without touching the new one
-            if let NetLog::Pull(label, before) = log
-                && let Ok(mut orig) = Session::open(&orig_path)
-            {
-                let _ = orig.pull_unshelve();
-                let _ = orig.op_end(&label, OpKind::Pull, *before);
-            }
-            return Ok((s.state()?, None, None));
+            // The user switched repositories while the network task was running: leave the new one alone and hand the
+            // pull's post-steps back, to run on the original repository outside this lock
+            return Ok((s.state()?, None, None, Some(log)));
         }
         // When the pull ends (not stopped in a conflict), restore the changes auto-shelved before it, then write the op log (spec §7.2)
         let note = if matches!(log, NetLog::Pull(..)) { s.pull_unshelve()? } else { None };
@@ -647,9 +643,20 @@ where
             _ => None,
         };
         s.reload()?;
-        Ok((s.state()?, op, note))
+        Ok((s.state()?, op, note, None))
     })
     .await?;
+    // Finish a pull of the repository the user switched away from: restore its auto-shelved changes and write its op log
+    // entry on a session of its own, so commands for the newly opened repository don't wait for it
+    if let Some(NetLog::Pull(label, before)) = left_behind {
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            if let Ok(mut orig) = Session::open(&old_path) {
+                let _ = orig.pull_unshelve();
+                let _ = orig.op_end(&label, OpKind::Pull, *before);
+            }
+        })
+        .await;
+    }
     Ok(Written { result: result?, state: st, op, note })
 }
 
