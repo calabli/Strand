@@ -739,6 +739,14 @@ fn open_new_window(path: String) -> CmdResult<()> {
     Ok(())
 }
 
+/// Trust a folder Git refused because another user owns it (the user clicked "trust and open")
+#[tauri::command]
+async fn trust_folder(path: String) -> CmdResult<()> {
+    tauri::async_runtime::spawn_blocking(move || strand_core::repo::trust_folder(std::path::Path::new(&path)))
+        .await
+        .map_err(|e| CoreError::git("后台任务异常结束", e))?
+}
+
 /// Close the main window (⌘W with no file tab shown)
 #[tauri::command]
 fn window_close(window: tauri::Window) -> CmdResult<()> {
@@ -2413,6 +2421,7 @@ pub fn run(adopted: Option<u128>) {
             lfs_pull,
             window_close,
             open_new_window,
+            trust_folder,
             notify,
             untracked_delete_all,
             stash_branch,

@@ -117,6 +117,8 @@ export default function App() {
   repoRef.current = repo;
   const repoGen = useRef(0);
   const [error, setError] = useState<string | null>(null);
+  // A folder Git refused to open because another user owns it: offered "trust and open"
+  const [trustAsk, setTrustAsk] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   /** Launching: the repository chosen by the startup setting is still opening, so the welcome page isn't shown yet */
   const [booting, setBooting] = useState(true);
@@ -599,6 +601,7 @@ export default function App() {
     const gen = ++repoGen.current;
     setBusy(true);
     setError(null);
+    setTrustAsk(null);
     try {
       const st = await api.repoOpen(path);
       if (gen !== repoGen.current) return;
@@ -650,6 +653,8 @@ export default function App() {
       );
     } catch (e) {
       if (gen !== repoGen.current) return;
+      const trust = e instanceof ApiError ? (e.detail as { trust?: unknown } | undefined)?.trust : undefined;
+      setTrustAsk(typeof trust === "string" ? trust : null);
       setError(e instanceof ApiError ? e.message : String(e));
       writeLast(null);
     } finally {
@@ -670,6 +675,17 @@ export default function App() {
       else setBooting(false);
     });
   }, [open]);
+
+  // Add the folder to Git's safe.directory, then open it
+  const trustAndOpen = async (path: string) => {
+    try {
+      await api.trustFolder(path);
+      setTrustAsk(null);
+      await open(path);
+    } catch (e) {
+      setError(msgOf(e));
+    }
+  };
 
   const choose = async () => {
     const p = await pickFolder();
@@ -1431,12 +1447,14 @@ export default function App() {
       kind: "error",
       title: text,
       actions: [
+        ...(trustAsk ? [{ label: t("信任并打开"), run: () => void trustAndOpen(trustAsk) }] : []),
         { label: t("查看控制台"), run: () => setTab("console") },
         { label: t("复制"), run: () => void navigator.clipboard.writeText(text).catch(() => {}) },
       ],
     });
     setError(null);
-  }, [error, repo]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [error, repo, trustAsk]);
 
   // App updates: checked on startup when enabled; the card shows the new version and download progress
   const updates = useUpdates({ say });
@@ -1474,6 +1492,13 @@ export default function App() {
           <h1>{t("打开一个仓库")}</h1>
           <p className="dim">{t("选择一个 Git 仓库所在的文件夹。")}</p>
           {error && <p className="err">{tr(error)}</p>}
+          {trustAsk && !busy && (
+            <div className="welcome-btns">
+              <button type="button" className="btn" onClick={() => void trustAndOpen(trustAsk)}>
+                {t("信任并打开")}
+              </button>
+            </div>
+          )}
           <div className="welcome-btns">
             <button type="button" className="primary" onClick={choose} disabled={busy}>
               {busy ? t("正在读取…") : t("选择文件夹")}

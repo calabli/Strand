@@ -483,14 +483,52 @@ pub(crate) fn explain_open_failure(path: &Path, git2_err: Option<&git2::Error>, 
     err("这个文件夹不是 Git 仓库".into())
 }
 
+/// Trust a folder Git refused because another user owns it: add it to `safe.directory` in the global Git config
+/// (system Git and libgit2 both read it), unless it's there already. Done only when the user asks for it.
+pub fn trust_folder(path: &Path) -> Result<()> {
+    trust_in(&["--global"], path)
+}
+
+/// [`trust_folder`] with the config file chosen by `scope` (`--global`, or `--file x` in tests)
+fn trust_in(scope: &[&str], path: &Path) -> Result<()> {
+    // Git and libgit2 compare the entry with the folder's real path (symlinks resolved), with forward slashes on
+    // Windows too and no trailing slash. canonicalize gives `\\?\C:\…` on Windows: drop that prefix.
+    let real = std::fs::canonicalize(path).map(|p| p.display().to_string()).unwrap_or_else(|_| path.display().to_string());
+    let real = match real.strip_prefix(r"\\?\") {
+        Some(rest) => rest.strip_prefix("UNC\\").map(|unc| format!(r"\\{unc}")).unwrap_or_else(|| rest.to_string()),
+        None => real,
+    };
+    let mut entry = real.replace('\\', "/");
+    while entry.len() > 1 && entry.ends_with('/') {
+        entry.pop();
+    }
+    if entry.is_empty() {
+        return Err(CoreError::new(ErrorCode::NotFound, "没有指定文件夹"));
+    }
+    let dir = std::env::temp_dir();
+    let get: Vec<&str> = ["config"].iter().chain(scope).chain(&["--get-all", "safe.directory"]).copied().collect();
+    // Exits with 1 and no output when the key isn't set
+    let have = git_cli::run(&dir, &get, None).unwrap_or_default();
+    if have.lines().any(|l| l.trim() == entry || l.trim() == "*") {
+        return Ok(());
+    }
+    let add: Vec<&str> = ["config"].iter().chain(scope).chain(&["--add", "safe.directory", entry.as_str()]).copied().collect();
+    git_cli::run(&dir, &add, None).map(|_| ())
+}
+
 /// The reason behind a libgit2 open failure
 fn libgit2_reason(path: &Path, e: &git2::Error, err: &dyn Fn(String) -> CoreError) -> CoreError {
     let msg = e.message().to_lowercase();
     if e.code() == git2::ErrorCode::Owner || msg.contains("not owned by current user") {
-        return err(format!(
-            "这个仓库文件夹的所有者不是当前用户，Git 出于安全考虑拒绝打开（外接硬盘、网络共享盘、用 sudo 克隆的仓库常见）。确认可信的话，运行 git config --global --add safe.directory \"{}\" 后再打开",
+        let mut c = err(format!(
+            "这个仓库文件夹的所有者不是当前用户，Git 出于安全考虑拒绝打开（外接硬盘、网络共享盘、用 sudo 克隆的仓库常见）。确认可信的话，点“信任并打开”，或者运行 git config --global --add safe.directory \"{}\"",
             path.display()
         ));
+        // The frontend offers the button when it sees `trust`: the folder to pass to trust_folder
+        if let Some(serde_json::Value::Object(d)) = c.detail.as_mut() {
+            d.insert("trust".into(), path.display().to_string().into());
+        }
+        return c;
     }
     if msg.contains("extension") {
         return err(format!("这个仓库用了 Strand 还不支持的格式（{}）", e.message()));
@@ -549,9 +587,31 @@ mod open_failure_tests {
         assert_eq!(c.code, ErrorCode::NotARepo);
         assert!(c.message.contains("所有者不是当前用户"), "{}", c.message);
         assert!(c.message.contains("git config --global --add safe.directory \"/Volumes/USB/proj\""), "{}", c.message);
+        assert_eq!(c.detail.as_ref().and_then(|d| d.get("trust")).and_then(|v| v.as_str()), Some("/Volumes/USB/proj"));
         // Other libgit2 failures keep its message
         let e = git2::Error::new(git2::ErrorCode::GenericError, git2::ErrorClass::Repository, "unsupported extension name extensions.foo");
         let c = explain_open_failure(Path::new("/nowhere/at/all"), Some(&e), e.message());
         assert!(c.message.contains("不支持的格式") && c.message.contains("extensions.foo"), "{}", c.message);
+        assert!(c.detail.as_ref().and_then(|d| d.get("trust")).is_none());
+    }
+
+    /// Trusting adds the folder once, with forward slashes and no trailing slash
+    #[test]
+    fn trusting_a_folder_adds_it_once() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = d.path().join("gitconfig");
+        let file = cfg.to_str().unwrap();
+        let scope = ["--file", file];
+        super::trust_in(&scope, Path::new("/Volumes/USB/proj/")).unwrap();
+        super::trust_in(&scope, Path::new("/Volumes/USB/proj")).unwrap();
+        super::trust_in(&scope, Path::new(r"D:\work\repo")).unwrap();
+        let out = std::process::Command::new("git").args(["config", "--file", file, "--get-all", "safe.directory"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "/Volumes/USB/proj\nD:/work/repo\n");
+        // A folder that exists is written as its real path
+        let real = std::fs::canonicalize(d.path()).unwrap().display().to_string().replace('\\', "/");
+        let real = real.strip_prefix("//?/").unwrap_or(&real).to_string();
+        super::trust_in(&scope, d.path()).unwrap();
+        let out = std::process::Command::new("git").args(["config", "--file", file, "--get-all", "safe.directory"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).lines().last(), Some(real.as_str()));
     }
 }

@@ -124,6 +124,8 @@ export const api = {
   gitCheck: (): Promise<GitInfo> => (inTauri ? call("git_check") : mock.gitCheck()),
   launchPath: (): Promise<string | null> => (inTauri ? call("launch_path") : Promise.resolve(null)),
   repoOpen: (path: string): Promise<RepoState> => (inTauri ? call("repo_open", { path }) : mock.repoOpen(path)),
+  /** Trust a folder Git refused because another user owns it (adds it to the global safe.directory) */
+  trustFolder: (path: string): Promise<void> => (inTauri ? call("trust_folder", { path }) : Promise.resolve()),
   repoState: (): Promise<RepoState> => (inTauri ? call("repo_state") : mock.repoState()),
   repoReload: (): Promise<RepoState> => (inTauri ? call("repo_reload") : mock.repoState()),
   /** Refresh triggered by file watching: changed is false and the log isn't re-read when refs and HEAD are unchanged */
