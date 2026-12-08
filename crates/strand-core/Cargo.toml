@@ -21,3 +21,6 @@ trash = "5"
 ureq = { version = "3", features = ["json"] }
 notify-debouncer-mini = "0.7"
 tempfile = "3"
+# Lines of code by language (code, comments, blank lines), counted in parallel
+tokei = { version = "15.0.0", default-features = false }
+rayon = "1"

@@ -44,7 +44,7 @@ import { ConsoleView } from "./components/ConsoleView";
 import { dirtyPaths, isDirty, setDirty, useDirty } from "./editState";
 import { clearNav, goBack, goForward, jump as navJump, setNavHost, type Place } from "./nav";
 import { clearSymbolCache, fuzzy, projectList, type Loc } from "./symbols";
-import { StatsWindow } from "./components/StatsWindow";
+import { StatsWindow, type StatsView } from "./components/StatsWindow";
 import { Balloons, NoteHistory } from "./components/Balloons";
 import { notify, type NoteSpec } from "./notify";
 import { MaintenanceWindow } from "./components/MaintenanceWindow";
@@ -285,7 +285,7 @@ export default function App() {
   const [newPr, setNewPr] = useState<{ title: string; body: string } | null>(null);
   const [prKey, setPrKey] = useState(0);
   /** Contribution statistics window */
-  const [statsOpen, setStatsOpen] = useState(false);
+  const [statsOpen, setStatsOpen] = useState<StatsView | null>(null);
   /** Repository maintenance window */
   const [maintOpen, setMaintOpen] = useState(false);
   /** Git hooks window */
@@ -627,7 +627,7 @@ export default function App() {
       setRemotesOpen(false);
       setCleanInto(null);
       setNewPr(null);
-      setStatsOpen(false);
+      setStatsOpen(null);
       setMaintOpen(false);
       setHooksOpen(false);
       setSparseOpen(false);
@@ -1592,7 +1592,8 @@ export default function App() {
       { id: "nav-back", section: v, icon: COMMIT_ICONS.undo, label: t("后退到跳转之前的位置"), hint: hintOf("navBack"), run: goBack },
       { id: "nav-forward", section: v, icon: COMMIT_ICONS.redo, label: t("前进"), hint: hintOf("navForward"), run: goForward },
       { id: "notes", section: v, icon: COMMIT_ICONS.history, label: t("通知记录…"), run: () => setHistoryOpen(true) },
-      { id: "stats", section: m, icon: COMMIT_ICONS.history, label: t("贡献统计…"), run: () => setStatsOpen(true) },
+      { id: "stats", section: m, icon: COMMIT_ICONS.history, label: t("贡献统计…"), run: () => setStatsOpen("contrib") },
+      { id: "code-lines", section: m, icon: COMMIT_ICONS.history, label: t("代码行数：按语言统计代码、注释和空行…"), run: () => setStatsOpen("lines") },
       { id: "sparse", section: m, icon: COMMIT_ICONS.folder, label: t("稀疏检出：只检出需要的目录…"), run: () => setSparseOpen(true) },
       { id: "preview-plugins", section: v, icon: COMMIT_ICONS.gear, label: t("预览插件…"), run: () => setPluginsOpen(true) },
       { id: "hooks", section: m, icon: COMMIT_ICONS.gear, label: t("Git 钩子（pre-commit 等）…"), run: () => setHooksOpen(true) },
@@ -2493,7 +2494,7 @@ export default function App() {
           onBrowse={choose}
           onClone={() => setCloneOpen(true)}
           onTerminal={openTerminal}
-          onStats={() => setStatsOpen(true)}
+          onStats={() => setStatsOpen("contrib")}
           onMaintenance={() => setMaintOpen(true)}
           onHooks={() => setHooksOpen(true)}
           onOpenNew={(p) => void api.openNewWindow(p).catch((e) => setError(errOf(e).message))}
@@ -2617,10 +2618,12 @@ export default function App() {
       )}
       {statsOpen && repo && (
         <StatsWindow
+          repo={repo.path}
           branch={repo.head.branch ?? t("分离头指针")}
-          onClose={() => setStatsOpen(false)}
+          view={statsOpen}
+          onClose={() => setStatsOpen(null)}
           onAuthor={(a) => {
-            setStatsOpen(false);
+            setStatsOpen(null);
             setTab("log");
             setUi((u) => ({ ...u, authors: [{ name: a.name, email: a.email, count: a.commits }], authorRule: null }));
           }}

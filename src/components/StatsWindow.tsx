@@ -1,15 +1,19 @@
-// Contribution statistics of the current branch (command palette and the repository menu): totals, commits per month,
-// when commits are made (weekday × hour), and a table of authors. Clicking an author filters the log to them.
-// One series per chart, in the accent color; magnitude in the heat map is one hue from light to dark.
+// Statistics of the repository (command palette and the repository menu), in two views:
+// - contributions of the current branch: totals, commits per month, when commits are made (weekday × hour), and a table
+//   of authors. Clicking an author filters the log to them. One series per chart, in the accent color; magnitude in the
+//   heat map is one hue from light to dark.
+// - lines of code by language in the working tree: code, comment and blank lines per language, and their totals.
+// Both share the folder filter and the rules for generated files.
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, errOf } from "../api/commands";
-import type { AuthorStats, Contributions } from "../api/types";
+import type { AuthorStats, CodeLines, Contributions } from "../api/types";
 import { Avatar } from "./Detail";
 import { useReturnFocus } from "./focus";
 import { formatTime } from "./format";
 import { t, tr } from "../i18n";
 
+export type StatsView = "contrib" | "lines";
 type Range = "30" | "90" | "365" | "all";
 const RANGES: { k: Range; label: () => string }[] = [
   { k: "30", label: () => t("30 天") },
@@ -19,6 +23,32 @@ const RANGES: { k: Range; label: () => string }[] = [
 ];
 const KEY = "strand.statsRange";
 const ALL_KEY = "strand.statsAllFiles";
+/** Own patterns of files whose lines aren't counted, per repository: { [repository path]: patterns } */
+const EXCLUDE_KEY = "strand.statsExclude";
+
+function loadExclude(repo: string): string[] {
+  try {
+    const all = JSON.parse(localStorage.getItem(EXCLUDE_KEY) ?? "{}");
+    const v = all?.[repo];
+    return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveExclude(repo: string, patterns: string[]) {
+  try {
+    const all = JSON.parse(localStorage.getItem(EXCLUDE_KEY) ?? "{}") ?? {};
+    if (patterns.length) all[repo] = patterns;
+    else delete all[repo];
+    localStorage.setItem(EXCLUDE_KEY, JSON.stringify(all));
+  } catch {
+    /* Only for this session */
+  }
+}
+
+/** The rule lines that count: not blank, not comments */
+const rules = (text: string) => text.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
 const WEEKDAYS = () => [t("周一"), t("周二"), t("周三"), t("周四"), t("周五"), t("周六"), t("周日")];
 
 const num = (n: number) => n.toLocaleString();
@@ -30,8 +60,21 @@ interface Tip {
   lines: string[];
 }
 
-export function StatsWindow({ branch, onClose, onAuthor }: { branch: string; onClose: () => void; onAuthor: (a: AuthorStats) => void }) {
+export function StatsWindow({
+  repo,
+  branch,
+  view: initialView,
+  onClose,
+  onAuthor,
+}: {
+  repo: string;
+  branch: string;
+  view: StatsView;
+  onClose: () => void;
+  onAuthor: (a: AuthorStats) => void;
+}) {
   useReturnFocus();
+  const [view, setView] = useState<StatsView>(initialView);
   const [range, setRange] = useState<Range>(() => {
     try {
       return (localStorage.getItem(KEY) as Range) || "365";
@@ -46,9 +89,18 @@ export function StatsWindow({ branch, onClose, onAuthor }: { branch: string; onC
       return false;
     }
   });
+  /** Only this folder or file: what's typed, and what's counted (after a pause in typing, or Enter) */
+  const [pathInput, setPathInput] = useState("");
+  const [path, setPath] = useState("");
+  const [exclude, setExclude] = useState(() => loadExclude(repo));
+  const [draft, setDraft] = useState(() => loadExclude(repo).join("\n"));
+  const [rulesOpen, setRulesOpen] = useState(false);
   const [data, setData] = useState<Contributions | null>(null);
+  const [lines, setLines] = useState<CodeLines | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  /** What each view's data was counted for: switching views doesn't count again unless something changed */
+  const counted = useRef<Record<StatsView, string | null>>({ contrib: null, lines: null });
   const [tip, setTip] = useState<Tip | null>(null);
   const box = useRef<HTMLDivElement>(null);
 
@@ -59,18 +111,44 @@ export function StatsWindow({ branch, onClose, onAuthor }: { branch: string; onC
     } catch {
       /* Only for this session */
     }
+    const options = { all_files: allFiles, exclude, path: path || null };
+    const key = JSON.stringify(view === "contrib" ? [range, options] : options);
+    if (counted.current[view] === key) {
+      setLoading(false);
+      setError(null);
+      return;
+    }
     let live = true;
     setLoading(true);
     setError(null);
-    const since = range === "all" ? null : Math.floor(Date.now() / 1000) - Number(range) * 86400;
-    api.contributions(since, allFiles).then(
-      (d) => live && (setData(d), setLoading(false)),
-      (e) => live && (setError(errOf(e).message), setLoading(false)),
-    );
+    const done = () => {
+      counted.current[view] = key;
+      setLoading(false);
+    };
+    const fail = (e: unknown) => live && (setError(errOf(e).message), setLoading(false));
+    if (view === "contrib") {
+      const since = range === "all" ? null : Math.floor(Date.now() / 1000) - Number(range) * 86400;
+      api.contributions(since, options).then((d) => live && (setData(d), done()), fail);
+    } else {
+      api.codeLines(options).then((d) => live && (setLines(d), done()), fail);
+    }
     return () => {
       live = false;
     };
-  }, [range, allFiles]);
+  }, [view, range, allFiles, exclude, path]);
+
+  useEffect(() => {
+    const id = setTimeout(() => setPath(pathInput.trim()), 400);
+    return () => clearTimeout(id);
+  }, [pathInput]);
+
+  /** Save the edited rules and count again */
+  const applyRules = () => {
+    const next = rules(draft);
+    if (next.join("\n") === exclude.join("\n")) return;
+    saveExclude(repo, next);
+    setExclude(next);
+  };
 
   /** Show a tooltip next to a mark (coordinates relative to the scrolling body) */
   const show = (e: React.MouseEvent | React.FocusEvent, lines: string[]) => {
@@ -89,26 +167,65 @@ export function StatsWindow({ branch, onClose, onAuthor }: { branch: string; onC
 
   return (
     <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal stats-win" role="dialog" aria-modal="true" aria-label={t("贡献统计")} onKeyDown={(e) => e.key === "Escape" && onClose()}>
+      <div className="modal stats-win" role="dialog" aria-modal="true" aria-label={view === "lines" ? t("代码行数") : t("贡献统计")} onKeyDown={(e) => e.key === "Escape" && onClose()}>
         <div className="stats-head">
-          <h2>{t("贡献统计")}</h2>
-          <span className="dim small mono">{branch}</span>
-          <span className="grow" />
-          <span className="seg" role="radiogroup" aria-label={t("时间范围")}>
-            {RANGES.map((r) => (
-              <button key={r.k} type="button" role="radio" aria-checked={range === r.k} className={range === r.k ? "on" : ""} onClick={() => setRange(r.k)}>
-                {r.label()}
-              </button>
-            ))}
+          <span className="seg stats-views" role="radiogroup" aria-label={t("统计什么")}>
+            <button type="button" role="radio" aria-checked={view === "contrib"} className={view === "contrib" ? "on" : ""} onClick={() => setView("contrib")}>
+              {t("贡献统计")}
+            </button>
+            <button type="button" role="radio" aria-checked={view === "lines"} className={view === "lines" ? "on" : ""} onClick={() => setView("lines")}>
+              {t("代码行数")}
+            </button>
           </span>
+          {view === "contrib" && <span className="dim small mono">{branch}</span>}
+          <span className="grow" />
+          <span className="stats-path">
+            <input
+              value={pathInput}
+              placeholder={t("整个仓库")}
+              aria-label={t("只统计这个文件夹或文件")}
+              title={t("只统计这个文件夹或文件（从仓库根目录写起，比如 src/ 或 README.md）")}
+              spellCheck={false}
+              onChange={(e) => setPathInput(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && setPath(pathInput.trim())}
+            />
+            {pathInput && (
+              <button type="button" className="ib" title={t("统计整个仓库")} aria-label={t("统计整个仓库")} onClick={() => (setPathInput(""), setPath(""))}>
+                ×
+              </button>
+            )}
+          </span>
+          {view === "contrib" && (
+            <span className="seg" role="radiogroup" aria-label={t("时间范围")}>
+              {RANGES.map((r) => (
+                <button key={r.k} type="button" role="radio" aria-checked={range === r.k} className={range === r.k ? "on" : ""} onClick={() => setRange(r.k)}>
+                  {r.label()}
+                </button>
+              ))}
+            </span>
+          )}
           <button type="button" className="ib" title={t("关闭（Esc）")} aria-label={t("关闭")} onClick={onClose} autoFocus>
             ×
           </button>
         </div>
         <div className="stats-body" ref={box} onScroll={hide} aria-busy={loading}>
           {error && <p className="err">{tr(error)}</p>}
-          {!data && !error && <p className="dim">{t("正在统计…")}</p>}
-          {data && (
+          {!(view === "contrib" ? data : lines) && !error && <p className="dim">{t("正在统计…")}</p>}
+          {view === "lines" && lines && (
+            <div className={loading ? "stats-stale" : ""}>
+              <Languages data={lines} path={path} />
+              <p className="dim small stats-note">
+                {t("统计工作区里受 Git 管理的文件（未跟踪的文件不算）；嵌在别的文件里的代码算在所在文件的语言下，比如 HTML 里的 JavaScript 算 HTML。")}
+                {lines.other_files > 0 && " " + t("另有 {0} 个文件不是能识别的语言（图片、数据等）或超过 8 MB，没算。", num(lines.other_files))}
+              </p>
+              <Generated
+                label={t("包括自动生成的文件")}
+                skipped={!allFiles && lines.skipped_files > 0 ? t("这次没算 {0} 个文件", num(lines.skipped_files)) : null}
+                {...{ allFiles, setAllFiles, rulesOpen, setRulesOpen, exclude, draft, setDraft, applyRules }}
+              />
+            </div>
+          )}
+          {view === "contrib" && data && (
             <div className={loading ? "stats-stale" : ""}>
               <div className="stats-tiles">
                 <Tile label={t("提交")} value={num(data.commits)} />
@@ -118,7 +235,7 @@ export function StatsWindow({ branch, onClose, onAuthor }: { branch: string; onC
               </div>
               {data.no_lines && <p className="dim small">{t("部分克隆的仓库里文件内容没有全部下载，不统计改动行数")}</p>}
               {!data.commits ? (
-                <p className="dim stats-empty">{t("这段时间当前分支上没有提交")}</p>
+                <p className="dim stats-empty">{path ? t("这段时间当前分支上没有改过 {0} 的提交", path) : t("这段时间当前分支上没有提交")}</p>
               ) : (
                 <>
                   <h3>{t("每月提交数")}</h3>
@@ -131,11 +248,11 @@ export function StatsWindow({ branch, onClose, onAuthor }: { branch: string; onC
               )}
               <p className="dim small stats-note">{t("只算当前分支的历史，不含合并提交；作者按 .mailmap 合并；时间按作者自己的时区。")}</p>
               {!data.no_lines && (
-                <label className="dim small stats-note check">
-                  <input type="checkbox" checked={allFiles} onChange={(e) => setAllFiles(e.target.checked)} />{" "}
-                  {t("改动行数包括锁文件和压缩过的文件（pnpm-lock.yaml、Cargo.lock、*.min.js 等）")}
-                  {!allFiles && data.skipped > 0 && <> · {t("这次没算 {0} 行", num(data.skipped))}</>}
-                </label>
+                <Generated
+                  label={t("改动行数包括自动生成的文件")}
+                  skipped={!allFiles && data.skipped > 0 ? t("这次没算 {0} 行", num(data.skipped)) : null}
+                  {...{ allFiles, setAllFiles, rulesOpen, setRulesOpen, exclude, draft, setDraft, applyRules }}
+                />
               )}
             </div>
           )}
@@ -154,11 +271,149 @@ export function StatsWindow({ branch, onClose, onAuthor }: { branch: string; onC
   );
 }
 
-function Tile({ label, value }: { label: string; value: string }) {
+/** Whether generated files count, and the person's own rules for what's generated */
+function Generated({
+  label,
+  skipped,
+  allFiles,
+  setAllFiles,
+  rulesOpen,
+  setRulesOpen,
+  exclude,
+  draft,
+  setDraft,
+  applyRules,
+}: {
+  label: string;
+  skipped: string | null;
+  allFiles: boolean;
+  setAllFiles: (v: boolean) => void;
+  rulesOpen: boolean;
+  setRulesOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  exclude: string[];
+  draft: string;
+  setDraft: (v: string) => void;
+  applyRules: () => void;
+}) {
+  return (
+    <>
+
+    <div className="dim small stats-note stats-lines">
+      <label className="check">
+        <input type="checkbox" checked={allFiles} onChange={(e) => setAllFiles(e.target.checked)} />
+        {label}
+      </label>
+      {skipped && <span>· {skipped}</span>}
+      <button type="button" className="linklike stats-rules-toggle" aria-expanded={rulesOpen} onClick={() => setRulesOpen((o) => !o)}>
+        {exclude.length ? t("哪些算自动生成（另有 {0} 条自己的规则）", exclude.length) : t("哪些算自动生成…")}
+      </button>
+    </div>
+    {rulesOpen && (
+      <div className="stats-rules">
+        <p className="dim small">
+          {t("默认不计行数的：锁文件（pnpm-lock.yaml、Cargo.lock、go.sum 等）、压缩过的文件（*.min.js、*.min.css），以及仓库的 .gitattributes 里标了 linguist-generated 的文件（写 -linguist-generated 则照算）。")}
+        </p>
+        <label className="small" htmlFor="stats-rules">
+          {t("再加上这些（每行一条，写法同 .gitattributes，比如 *.snap、vendor/**；只对这个仓库有效）：")}
+        </label>
+        <textarea
+          id="stats-rules"
+          className="mono"
+          rows={4}
+          spellCheck={false}
+          value={draft}
+          placeholder={"*.snap\nvendor/**"}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={applyRules}
+        />
+        <div className="stats-rules-foot">
+          <span className="dim small">{t("离开输入框后生效")}</span>
+          <button type="button" className="btn" disabled={rules(draft).join("\n") === exclude.join("\n")} onClick={applyRules}>
+            {t("应用")}
+          </button>
+        </div>
+      </div>
+    )}
+    </>
+  );
+}
+
+/** Lines by language: totals, then a table with a bar for each language's share of all lines */
+function Languages({ data, path }: { data: CodeLines; path: string }) {
+  const [all, setAll] = useState(false);
+  const total = data.total;
+  const lines = (l: { code: number; comments: number; blanks: number }) => l.code + l.comments + l.blanks;
+  const sum = lines(total);
+  const pct = (n: number) => (sum ? (n / sum) * 100 : 0).toFixed(1) + "%";
+  const max = Math.max(1, ...data.languages.map(lines));
+  const list = all ? data.languages : data.languages.slice(0, 25);
+  if (!data.languages.length) return <p className="dim stats-empty">{path ? t("{0} 里没有能识别语言的文件", path) : t("仓库里没有能识别语言的文件")}</p>;
+  return (
+    <>
+      <div className="stats-tiles">
+        <Tile label={t("总行数")} value={num(sum)} sub={t("{0} 个文件 · {1} 种语言", num(total.files), data.languages.length)} />
+        <Tile label={t("代码行")} value={num(total.code)} sub={pct(total.code)} />
+        <Tile label={t("注释行")} value={num(total.comments)} sub={pct(total.comments)} />
+        <Tile label={t("空行")} value={num(total.blanks)} sub={pct(total.blanks)} />
+      </div>
+      <h3>{t("各语言")}</h3>
+      <table className="stats-authors stats-langs">
+        <thead>
+          <tr>
+            <th>{t("语言")}</th>
+            <th className="num">{t("文件数")}</th>
+            <th className="num">{t("代码")}</th>
+            <th className="num">{t("注释")}</th>
+            <th className="num">{t("空行")}</th>
+            <th className="num">{t("合计")}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {list.map((l) => (
+            <tr key={l.name}>
+              <td>{l.name}</td>
+              <td className="num mono">{num(l.files)}</td>
+              <td className="num mono">{num(l.code)}</td>
+              <td className="num mono">{num(l.comments)}</td>
+              <td className="num mono">{num(l.blanks)}</td>
+              <td className="num stats-share">
+                <span className="stats-bar" style={{ width: `${(lines(l) / max) * 100}%` }} aria-hidden="true" />
+                <span className="mono">{num(lines(l))}</span>
+                <span className="dim small"> {pct(lines(l))}</span>
+              </td>
+            </tr>
+          ))}
+          {!all && data.languages.length > 25 && (
+            <tr>
+              <td colSpan={6}>
+                <button type="button" className="btn sm" onClick={() => setAll(true)}>
+                  {t("显示全部 {0} 种语言", data.languages.length)}
+                </button>
+              </td>
+            </tr>
+          )}
+        </tbody>
+        <tfoot>
+          <tr>
+            <td>{t("合计")}</td>
+            <td className="num mono">{num(total.files)}</td>
+            <td className="num mono">{num(total.code)}</td>
+            <td className="num mono">{num(total.comments)}</td>
+            <td className="num mono">{num(total.blanks)}</td>
+            <td className="num mono">{num(sum)}</td>
+          </tr>
+        </tfoot>
+      </table>
+    </>
+  );
+}
+
+function Tile({ label, value, sub }: { label: string; value: string; sub?: string }) {
   return (
     <div className="stats-tile">
       <div className="dim small">{label}</div>
       <div className="stats-num">{value}</div>
+      {sub && <div className="dim small stats-sub">{sub}</div>}
     </div>
   );
 }

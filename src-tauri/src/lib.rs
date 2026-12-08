@@ -811,9 +811,20 @@ async fn branches_delete(state: State<'_, AppState>, names: Vec<String>) -> CmdR
 
 /// Contribution statistics of the current branch since a time (Unix seconds; None = all history); runs without holding the repository
 #[tauri::command]
-async fn contributions(state: State<'_, AppState>, since: Option<i64>, all_files: Option<bool>) -> CmdResult<strand_core::stats::Contributions> {
+async fn contributions(state: State<'_, AppState>, since: Option<i64>, options: Option<strand_core::stats::StatsOptions>) -> CmdResult<strand_core::stats::Contributions> {
     let path = repo_path(&state)?;
-    tauri::async_runtime::spawn_blocking(move || strand_core::stats::contributions(&path, since, all_files.unwrap_or(false)))
+    let options = options.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || strand_core::stats::contributions(&path, since, &options))
+        .await
+        .map_err(|e| CoreError::git("后台任务异常结束", e))?
+}
+
+/// Lines of code by language in the tracked files of the working tree (code, comments, blank lines); runs without holding the repository
+#[tauri::command]
+async fn code_lines(state: State<'_, AppState>, options: Option<strand_core::stats::StatsOptions>) -> CmdResult<strand_core::code_lines::CodeLines> {
+    let path = repo_path(&state)?;
+    let options = options.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || strand_core::code_lines::code_lines(&path, &options))
         .await
         .map_err(|e| CoreError::git("后台任务异常结束", e))?
 }
@@ -2420,6 +2431,7 @@ pub fn run(adopted: Option<u128>) {
             repo_terminal,
             merged_branches,
             contributions,
+            code_lines,
             sparse_state,
             sparse_dirs,
             sparse_set,

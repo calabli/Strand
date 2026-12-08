@@ -1,7 +1,7 @@
 // Sample data for the browser preview. Only used when running without Tauri.
 
 import { authorRule } from "./authorRule";
-import type { RebasePlan, CheckKind, CheckRun, ChecksConfig, ChecksInfo, Commit, GitInfo, GraphRow, LogAuthor, LogFilter, LogPage, LogSort, OpInfo, OpKind, OpList, RepoState, Submodule, MergedBranch, Hosting, PullRequest, Checks, Contributions, RepoSize } from "./types";
+import type { RebasePlan, CheckKind, CheckRun, ChecksConfig, ChecksInfo, Commit, GitInfo, GraphRow, LogAuthor, LogFilter, LogPage, LogSort, OpInfo, OpKind, OpList, RepoState, Submodule, MergedBranch, Hosting, PullRequest, Checks, Contributions, RepoSize, StatsOptions } from "./types";
 
 const delay = <T,>(v: T) => new Promise<T>((r) => setTimeout(() => r(v), 60));
 
@@ -1233,7 +1233,41 @@ export const prCreate = (title: string, head: string, base: string, draft: boole
 };
 
 // Contribution statistics: generated sample data (a few authors over two years, working hours heavier)
-export const contributions = (since: number | null) => {
+/** Lines of code by language: a fixed made-up repository; a folder keeps a share of it */
+export const codeLines = (options: StatsOptions = {}) => {
+  const share = options.path ? 0.3 : 1;
+  const rows: [string, number, number, number, number][] = [
+    ["TypeScript", 212, 41820, 5310, 6120],
+    ["Rust", 96, 38950, 7420, 5210],
+    ["Go", 41, 9120, 1380, 1460],
+    ["Java", 23, 6240, 1910, 980],
+    ["CSS", 9, 5230, 410, 720],
+    ["Markdown", 18, 0, 3920, 1210],
+    ["HTML", 6, 1840, 120, 160],
+    ["JSON", 14, 1320, 0, 4],
+    ["YAML", 7, 410, 60, 52],
+    ["Shell", 5, 220, 48, 40],
+  ];
+  const languages = rows.map(([name, files, code, comments, blanks]) => ({
+    name,
+    files: Math.max(1, Math.round(files * share)),
+    code: Math.round(code * share),
+    comments: Math.round(comments * share),
+    blanks: Math.round(blanks * share),
+  }));
+  if (options.all_files) languages.splice(7, 0, { name: "YAML (lock)", files: 1, code: 9840, comments: 0, blanks: 1 });
+  const total = languages.reduce((t, l) => ({ ...t, files: t.files + l.files, code: t.code + l.code, comments: t.comments + l.comments, blanks: t.blanks + l.blanks }), {
+    name: "",
+    files: 0,
+    code: 0,
+    comments: 0,
+    blanks: 0,
+  });
+  languages.sort((a, b) => b.code + b.comments + b.blanks - (a.code + a.comments + a.blanks));
+  return delay({ languages, total, other_files: Math.round(37 * share), skipped_files: options.all_files ? 0 : 2 + (options.exclude?.length ?? 0) });
+};
+
+export const contributions = (since: number | null, options: StatsOptions = {}) => {
   const people = [
     { name: "林夏", email: "linxia@example.com", w: 9 },
     { name: "周远", email: "zhou@example.com", w: 6 },
@@ -1254,7 +1288,8 @@ export const contributions = (since: number | null) => {
     const wd = (d.getDay() + 6) % 7;
     const h = d.getHours();
     const busy = (wd < 5 ? 1 : 0.25) * (h >= 9 && h <= 19 ? 1 : h >= 21 || h < 7 ? 0.08 : 0.4);
-    if (rnd() > busy) continue;
+    // A folder or file: only some commits touch it
+    if (rnd() > busy * (options.path ? 0.35 : 1)) continue;
     let r = rnd() * total;
     const i = people.findIndex((p) => (r -= p.w) < 0);
     const a = authors[i < 0 ? 0 : i];
@@ -1282,7 +1317,7 @@ export const contributions = (since: number | null) => {
     added: list.reduce((n, a) => n + a.added, 0),
     deleted: list.reduce((n, a) => n + a.deleted, 0),
     no_lines: false,
-    skipped: 1840,
+    skipped: options.all_files ? 0 : 1840 + 420 * (options.exclude?.length ?? 0),
   });
 };
 

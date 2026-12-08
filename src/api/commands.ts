@@ -5,7 +5,8 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import type {
-  Contributions,
+  Contributions, CodeLines,
+  StatsOptions,
   DirEntry,
   SparseState,
   Textconv,
@@ -255,7 +256,9 @@ export const api = {
   repoGc: (taskId: string, aggressive: boolean): Promise<Written<null>> => (inTauri ? call("repo_gc", { taskId, aggressive }) : mock.repoGc()),
   rerereGet: (): Promise<boolean> => (inTauri ? call("rerere_get") : mock.rerereGet()),
   rerereSet: (on: boolean): Promise<void> => (inTauri ? call("rerere_set", { on }) : mock.rerereSet(on)),
-  contributions: (since: number | null, allFiles = false): Promise<Contributions> => (inTauri ? call("contributions", { since, allFiles }) : mock.contributions(since)),
+  contributions: (since: number | null, options: StatsOptions = {}): Promise<Contributions> =>
+    inTauri ? call("contributions", { since, options }) : mock.contributions(since, options),
+  codeLines: (options: StatsOptions = {}): Promise<CodeLines> => (inTauri ? call("code_lines", { options }) : mock.codeLines(options)),
   /** Where origin is hosted; null when it isn't GitHub or GitLab */
   hostingInfo: (): Promise<Hosting | null> => (inTauri ? call("hosting_info") : mock.hostingInfo()),
   hostingSetToken: (token: string): Promise<void> => (inTauri ? call("hosting_set_token", { token }) : mock.hostingSetToken(token)),

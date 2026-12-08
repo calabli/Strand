@@ -933,6 +933,16 @@ export interface MonthStats {
   deleted: number;
 }
 
+/** What contribution statistics count */
+export interface StatsOptions {
+  /** Count lines in generated files too (lockfiles, minified files, linguist-generated, own patterns) */
+  all_files?: boolean;
+  /** More files whose lines aren't counted, as .gitattributes patterns */
+  exclude?: string[];
+  /** Only this folder or file, from the repository root */
+  path?: string | null;
+}
+
 /** Contribution statistics of the current branch */
 export interface Contributions {
   authors: AuthorStats[];
@@ -944,8 +954,29 @@ export interface Contributions {
   deleted: number;
   /** Lines weren't counted (partial clone) */
   no_lines: boolean;
-  /** Lines in lockfiles and minified files left out of the counts */
+  /** Lines in generated files left out of the counts */
   skipped: number;
+}
+
+/** Lines of one language (or of all, in the totals) */
+export interface LanguageLines {
+  /** "Go", "Java", "HTML"…; empty in the totals */
+  name: string;
+  files: number;
+  code: number;
+  comments: number;
+  blanks: number;
+}
+
+/** Lines of code by language in the tracked files of the working tree */
+export interface CodeLines {
+  /** Most lines first */
+  languages: LanguageLines[];
+  total: LanguageLines;
+  /** Tracked files that aren't a known language, or are too large */
+  other_files: number;
+  /** Generated files left out */
+  skipped_files: number;
 }
 
 /** Repository size (bytes) for maintenance */

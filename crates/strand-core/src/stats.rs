@@ -2,13 +2,16 @@
 //! commits are made (weekday × hour, in each author's own time zone). One `git log --shortstat` over a time range;
 //! merge commits are left out (their changes are counted in the commits they merge). Authors are grouped by name and
 //! email after .mailmap. In a partial clone file contents may be missing locally, so lines aren't counted there
-//! (counting would download every changed file). Lines in lockfiles and minified files are left out unless asked
-//! for: one dependency update rewrites thousands of them and would drown out the work people actually wrote.
+//! (counting would download every changed file). Lines in generated files are left out unless asked for: one
+//! dependency update rewrites thousands of lines in a lockfile and would drown out the work people actually wrote.
+//! Generated means a known lockfile or minified file ([`is_generated`]), a file `.gitattributes` marks
+//! `linguist-generated` (GitHub's convention; `-linguist-generated` counts a file after all), or one matching the
+//! person's own patterns. The statistics can also be limited to one folder or file.
 
 use std::collections::HashMap;
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::git_cli;
 use crate::Result;
@@ -51,14 +54,27 @@ pub struct Contributions {
     pub skipped: u64,
 }
 
+/// What to count
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct StatsOptions {
+    /// Count lines in generated files too
+    pub all_files: bool,
+    /// More files whose lines aren't counted: `.gitattributes` patterns (`*.snap`, `vendor/**`, a name without `/`
+    /// matches at any depth)
+    pub exclude: Vec<String>,
+    /// Only this folder or file (from the repository root; a leading or trailing `/` is fine): commits that touch it
+    /// and lines in it
+    pub path: Option<String>,
+}
+
 const FORMAT: &str = "--format=%x1e%aN%x1f%aE%x1f%at%x1f%ad";
 
 /// Statistics for HEAD's history since `since` (Unix seconds; None = all of it), by author date: the charts place
 /// commits by author date, so the range must too. `git log --since` only knows the committer date, which is normally
 /// the same or later (rebases and cherry-picks move it forward), so it serves as a quick pre-filter that returns a
 /// superset, and [`parse`] drops the commits authored before `since`.
-/// `all_files` counts lines in lockfiles and minified files too.
-pub fn contributions(dir: &Path, since: Option<i64>, all_files: bool) -> Result<Contributions> {
+pub fn contributions(dir: &Path, since: Option<i64>, opts: &StatsOptions) -> Result<Contributions> {
     let no_lines = crate::log_filter::is_partial_clone(dir);
     let since_arg = since.map(|s| format!("--since=@{s}"));
     let mut args = vec!["-c", "core.quotepath=false", "log", "--no-merges", FORMAT, "--date=format:%Y-%m|%u|%H"];
@@ -69,18 +85,109 @@ pub fn contributions(dir: &Path, since: Option<i64>, all_files: bool) -> Result<
         args.push(s);
     }
     args.push("HEAD");
+    let spec = path_spec(opts)?;
+    if let Some(spec) = &spec {
+        args.extend(["--", spec.as_str()]);
+    }
     let out = git_cli::run_env(dir, &args, None, &[("GIT_NO_LAZY_FETCH", "1")]).or_else(|e| {
         // No commits yet: nothing to count
         if git2::Repository::open(dir).is_ok_and(|r| r.head().is_err()) { Ok(String::new()) } else { Err(e) }
     })?;
-    let mut c = parse(&out, since, all_files);
+    let mut c = if no_lines || opts.all_files {
+        parse(&out, since, &|_| false)
+    } else {
+        let mut paths: Vec<&str> = out.lines().filter_map(numstat).map(|(_, _, p)| p).collect();
+        paths.sort_unstable();
+        paths.dedup();
+        let paths: Vec<String> = paths.into_iter().map(new_path).filter(|p| !p.is_empty()).collect();
+        let marks = attributes(dir, &paths, &opts.exclude);
+        parse(&out, since, &|p| match marks.get(p) {
+            Some(&m) => m,
+            None => is_generated(p),
+        })
+    };
     c.no_lines = no_lines;
     Ok(c)
 }
 
+/// The options' folder or file as a pathspec, None for the whole repository
+pub(crate) fn path_spec(opts: &StatsOptions) -> Result<Option<String>> {
+    match opts.path.as_deref().map(|p| p.trim().trim_matches('/')).filter(|p| !p.is_empty()) {
+        Some(p) => Ok(Some(pathspec(p)?)),
+        None => Ok(None),
+    }
+}
+
+/// A folder or file as a literal pathspec from the repository root (no wildcards, can't be an option)
+fn pathspec(p: &str) -> Result<String> {
+    let bad = p.starts_with('-') || Path::new(p).is_absolute() || p.split(['/', '\\']).any(|c| c == "..") || p.contains(['\n', '\0']);
+    if bad {
+        return Err(crate::CoreError::new(crate::ErrorCode::InvalidName, format!("路径写得不对：{p}")));
+    }
+    Ok(format!(":(top,literal){p}"))
+}
+
+/// Which changed paths `.gitattributes` or the person's patterns decide about: true = generated, false = counted
+/// (`-linguist-generated`). Paths left out are decided by [`is_generated`]. One `git check-attr` for all paths; the
+/// patterns go in a temporary attributes file as `strand-generated`.
+pub(crate) fn attributes(dir: &Path, paths: &[String], exclude: &[String]) -> HashMap<String, bool> {
+    if paths.is_empty() {
+        return HashMap::new();
+    }
+    let mut attrs = String::new();
+    for pat in exclude.iter().map(|p| p.trim()).filter(|p| !p.is_empty() && !p.starts_with(['#', '!']) && !p.contains(['\n', '\r'])) {
+        if pat.contains([' ', '\t', '"']) {
+            attrs.push_str(&format!("\"{}\" strand-generated\n", pat.replace('\\', "\\\\").replace('"', "\\\"")));
+        } else {
+            attrs.push_str(&format!("{pat} strand-generated\n"));
+        }
+    }
+    let Ok(file) = tempfile::NamedTempFile::new() else { return HashMap::new() };
+    if std::fs::write(file.path(), &attrs).is_err() {
+        return HashMap::new();
+    }
+    let cfg = format!("core.attributesFile={}", file.path().display());
+    let input: String = paths.iter().map(|p| format!("{p}\0")).collect();
+    let Ok(res) = git_cli::run(dir, &["-c", &cfg, "check-attr", "-z", "--stdin", "linguist-generated", "strand-generated"], Some(&input)) else {
+        return HashMap::new();
+    };
+    let mut marks: HashMap<String, bool> = HashMap::new();
+    let f: Vec<&str> = res.split('\0').collect();
+    for &[path, attr, value] in f.as_chunks::<3>().0 {
+        let mark = match (attr, value) {
+            ("strand-generated", "set") => Some(true),
+            ("linguist-generated", "set" | "true") => Some(true),
+            ("linguist-generated", "unset" | "false") => Some(false),
+            _ => None,
+        };
+        // The person's own pattern wins over .gitattributes
+        if let Some(m) = mark
+            && marks.get(path) != Some(&true)
+        {
+            marks.insert(path.to_string(), m);
+        }
+    }
+    marks
+}
+
+/// The path a numstat entry ends up at: "a => b" is b, "src/{old => new}/f" is src/new/f, "{ => sub}/f" is sub/f
+fn new_path(p: &str) -> String {
+    let p = p.trim_matches('"');
+    if let (Some(open), Some(close)) = (p.find('{'), p.rfind('}'))
+        && let Some(arrow) = p[open..close].find(" => ")
+    {
+        let joined = format!("{}{}{}", &p[..open], &p[open + arrow + 4..close], &p[close + 1..]);
+        return joined.replace("//", "/").trim_start_matches('/').to_string();
+    }
+    match p.rfind(" => ") {
+        Some(i) => p[i + 4..].to_string(),
+        None => p.to_string(),
+    }
+}
+
 /// Read `git log` output in FORMAT (with --numstat, --shortstat or neither), keeping commits authored at or after
-/// `since`. With --numstat, lines in generated files are left out unless `all_files`.
-pub fn parse(out: &str, since: Option<i64>, all_files: bool) -> Contributions {
+/// `since`. With --numstat, lines in files `generated` says yes to (given the path the file ends up at) are left out.
+pub fn parse(out: &str, since: Option<i64>, generated: &dyn Fn(&str) -> bool) -> Contributions {
     let mut authors: HashMap<(String, String), AuthorStats> = HashMap::new();
     let mut months: HashMap<String, MonthStats> = HashMap::new();
     let mut heat = vec![[0u32; 24]; 7];
@@ -99,7 +206,7 @@ pub fn parse(out: &str, since: Option<i64>, all_files: bool) -> Contributions {
         let (mut added, mut deleted) = (0, 0);
         for l in lines {
             if let Some((a, d, path)) = numstat(l) {
-                if all_files || !is_generated(path) {
+                if !generated(&new_path(path)) {
                     added += a;
                     deleted += d;
                 } else {
@@ -156,8 +263,8 @@ fn numstat(l: &str) -> Option<(u64, u64, &str)> {
 
 /// Lockfiles and minified files: written by tools, not people. `path` may be a rename ("a => b", "dir/{a => b}/f").
 pub fn is_generated(path: &str) -> bool {
-    let p = path.rfind("=> ").map_or(path, |i| &path[i + 3..]);
-    let name = p.rsplit('/').next().unwrap_or(p).trim_end_matches(['}', '"']);
+    let p = new_path(path);
+    let name = p.rsplit('/').next().unwrap_or(&p);
     const LOCKS: &[&str] = &[
         "pnpm-lock.yaml", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "bun.lock", "bun.lockb", "deno.lock",
         "Cargo.lock", "Gemfile.lock", "poetry.lock", "Pipfile.lock", "uv.lock", "pdm.lock", "composer.lock", "go.sum",
@@ -213,7 +320,7 @@ mod tests {
         let out = "\x1eLin Xia\x1flin@example.com\x1f1794645000\x1f2026-11|5|14\n\n 2 files changed, 10 insertions(+), 2 deletions(-)\n\
                    \x1eZhou\x1fzhou@example.com\x1f1789000000\x1f2026-09|1|09\n\n 1 file changed, 3 deletions(-)\n\
                    \x1eLin Xia\x1fLIN@example.com\x1f1789100000\x1f2026-09|7|23\n\n 1 file changed, 1 insertion(+)\n";
-        let c = parse(out, None, false);
+        let c = parse(out, None, &is_generated);
         assert_eq!((c.commits, c.added, c.deleted), (3, 11, 5));
         assert_eq!(c.authors.len(), 2);
         assert_eq!((c.authors[0].name.as_str(), c.authors[0].commits, c.authors[0].added), ("Lin Xia", 2, 11));
@@ -237,12 +344,12 @@ mod tests {
         git(&["commit", "-qm", "one"]);
         std::fs::write(p.join("f.txt"), "1\n3\n4\n5\n").unwrap();
         git(&["commit", "-qam", "two"]);
-        let c = contributions(p, None, false).unwrap();
+        let c = contributions(p, None, &StatsOptions::default()).unwrap();
         assert_eq!((c.commits, c.added, c.deleted, c.authors.len()), (2, 5, 1, 1));
         assert_eq!(c.months.len(), 1);
         assert_eq!(c.heat.iter().flatten().sum::<u32>(), 2);
         // A range that starts after both commits
-        assert_eq!(contributions(p, Some(i64::from(i32::MAX)), false).unwrap().commits, 0);
+        assert_eq!(contributions(p, Some(i64::from(i32::MAX)), &StatsOptions::default()).unwrap().commits, 0);
     }
 
     #[test]
@@ -265,11 +372,75 @@ mod tests {
         // A commit that only touches the lockfile still counts as a commit
         std::fs::write(p.join("Cargo.lock"), "z\n".repeat(10)).unwrap();
         git(&["commit", "-qam", "deps"]);
-        let c = contributions(p, None, false).unwrap();
+        let c = contributions(p, None, &StatsOptions::default()).unwrap();
         assert_eq!((c.commits, c.added, c.deleted, c.skipped), (2, 1, 0, 600 + 510));
         assert_eq!(c.authors[0].added, 1);
-        let all = contributions(p, None, true).unwrap();
+        let all = contributions(p, None, &StatsOptions { all_files: true, ..Default::default() }).unwrap();
         assert_eq!((all.commits, all.added, all.deleted, all.skipped), (2, 611, 500, 0));
+    }
+
+    /// Patterns of the person's own, .gitattributes both ways, and limiting to one folder
+    #[test]
+    fn own_patterns_gitattributes_and_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git").args(args).current_dir(p).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap().status.success();
+            assert!(ok, "{args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "A"]);
+        git(&["config", "user.email", "a@example.com"]);
+        let write = |f: &str, n: usize| {
+            let full = p.join(f);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, "x\n".repeat(n)).unwrap();
+        };
+        write("src/app.rs", 1);
+        write("src/__snapshots__/app.snap", 10);
+        write("gen/api.ts", 20);
+        write("Cargo.lock", 40);
+        write("docs/my notes.md", 80);
+        // gen/ is generated for GitHub too; the lockfile is counted after all
+        std::fs::write(p.join(".gitattributes"), "gen/** linguist-generated\nCargo.lock -linguist-generated\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "one"]);
+        let opts = |exclude: &[&str], path: Option<&str>| StatsOptions { all_files: false, exclude: exclude.iter().map(|s| s.to_string()).collect(), path: path.map(Into::into) };
+
+        // .gitattributes (2 lines) + app.rs + Cargo.lock + notes; gen/ is left out
+        let c = contributions(p, None, &opts(&[], None)).unwrap();
+        assert_eq!((c.added, c.skipped), (2 + 1 + 40 + 80 + 10, 20));
+        // Own patterns: a name matches at any depth, a quoted one may have spaces; comments and blank lines are skipped
+        let c = contributions(p, None, &opts(&["*.snap", "# comment", "", "docs/my notes.md"], None)).unwrap();
+        assert_eq!((c.added, c.skipped), (2 + 1 + 40, 20 + 10 + 80));
+        // An own pattern wins over -linguist-generated
+        let c = contributions(p, None, &opts(&["Cargo.lock"], None)).unwrap();
+        assert_eq!(c.skipped, 20 + 40);
+        // Only src/: its lines, and only commits touching it
+        let c = contributions(p, None, &opts(&["*.snap"], Some("src/"))).unwrap();
+        assert_eq!((c.commits, c.added, c.skipped), (1, 1, 10));
+        write("docs/other.md", 3);
+        git(&["add", "."]);
+        git(&["commit", "-qm", "docs only"]);
+        assert_eq!(contributions(p, None, &opts(&[], Some("src"))).unwrap().commits, 1);
+        assert_eq!(contributions(p, None, &opts(&[], None)).unwrap().commits, 2);
+        // The path is literal and can't be an option or leave the repository
+        assert_eq!(contributions(p, None, &opts(&[], Some("src/*.rs"))).unwrap().commits, 0);
+        for bad in ["--all", "../x", "src/../../x"] {
+            assert!(contributions(p, None, &opts(&[], Some(bad))).is_err(), "{bad}");
+        }
+        // A leading slash means the repository root, as in .gitignore
+        assert_eq!(contributions(p, None, &opts(&[], Some("/src/"))).unwrap().commits, 1);
+    }
+
+    #[test]
+    fn rename_paths() {
+        assert_eq!(new_path("a.txt => b.txt"), "b.txt");
+        assert_eq!(new_path("src/{old => new}/f.rs"), "src/new/f.rs");
+        assert_eq!(new_path("src/{ => sub}/f.rs"), "src/sub/f.rs");
+        assert_eq!(new_path("{a => b}/f.rs"), "b/f.rs");
+        assert_eq!(new_path("src/{sub => }/f.rs"), "src/f.rs");
+        assert_eq!(new_path("plain/path.rs"), "plain/path.rs");
     }
 
     #[test]
@@ -299,10 +470,10 @@ mod tests {
         git(&["commit", "-qm", "old"], &[("GIT_AUTHOR_DATE", "@1000000000 +0000"), ("GIT_COMMITTER_DATE", "@2000000000 +0000")]);
         std::fs::write(p.join("f.txt"), "1\n2\n").unwrap();
         git(&["commit", "-qam", "new"], &[("GIT_AUTHOR_DATE", "@2000000000 +0000"), ("GIT_COMMITTER_DATE", "@2000000000 +0000")]);
-        let c = contributions(p, Some(1_900_000_000), false).unwrap();
+        let c = contributions(p, Some(1_900_000_000), &StatsOptions::default()).unwrap();
         assert_eq!(c.commits, 1);
         assert_eq!(c.months.len(), 1);
         assert_eq!(c.authors[0].first, 2_000_000_000);
-        assert_eq!(contributions(p, None, false).unwrap().commits, 2);
+        assert_eq!(contributions(p, None, &StatsOptions::default()).unwrap().commits, 2);
     }
 }
