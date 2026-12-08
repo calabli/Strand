@@ -12,41 +12,15 @@ import { Avatar } from "./Detail";
 import { useReturnFocus } from "./focus";
 import { formatTime } from "./format";
 import { t, tr } from "../i18n";
+import { type Range, setStatsAllFiles, setStatsExclude, setStatsRange, statsAllFiles, statsExclude, statsRange, useStatsPrefs } from "../statsPrefs";
 
 export type StatsView = "contrib" | "lines";
-type Range = "30" | "90" | "365" | "all";
 const RANGES: { k: Range; label: () => string }[] = [
   { k: "30", label: () => t("30 天") },
   { k: "90", label: () => t("90 天") },
   { k: "365", label: () => t("1 年") },
   { k: "all", label: () => t("全部") },
 ];
-const KEY = "strand.statsRange";
-const ALL_KEY = "strand.statsAllFiles";
-/** Own patterns of files whose lines aren't counted, per repository: { [repository path]: patterns } */
-const EXCLUDE_KEY = "strand.statsExclude";
-
-function loadExclude(repo: string): string[] {
-  try {
-    const all = JSON.parse(localStorage.getItem(EXCLUDE_KEY) ?? "{}");
-    const v = all?.[repo];
-    return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveExclude(repo: string, patterns: string[]) {
-  try {
-    const all = JSON.parse(localStorage.getItem(EXCLUDE_KEY) ?? "{}") ?? {};
-    if (patterns.length) all[repo] = patterns;
-    else delete all[repo];
-    localStorage.setItem(EXCLUDE_KEY, JSON.stringify(all));
-  } catch {
-    /* Only for this session */
-  }
-}
-
 /** The rule lines that count: not blank, not comments */
 const rules = (text: string) => text.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
 const WEEKDAYS = () => [t("周一"), t("周二"), t("周三"), t("周四"), t("周五"), t("周六"), t("周日")];
@@ -75,25 +49,22 @@ export function StatsWindow({
 }) {
   useReturnFocus();
   const [view, setView] = useState<StatsView>(initialView);
-  const [range, setRange] = useState<Range>(() => {
-    try {
-      return (localStorage.getItem(KEY) as Range) || "365";
-    } catch {
-      return "365";
-    }
-  });
-  const [allFiles, setAllFiles] = useState(() => {
-    try {
-      return localStorage.getItem(ALL_KEY) === "1";
-    } catch {
-      return false;
-    }
-  });
+  // Shared with the other windows: a change there shows here too
+  useStatsPrefs();
+  const range = statsRange();
+  const allFiles = statsAllFiles();
+  const excludeText = statsExclude(repo).join("\n");
+  const exclude = useMemo(() => (excludeText ? excludeText.split("\n") : []), [excludeText]);
   /** Only this folder or file: what's typed, and what's counted (after a pause in typing, or Enter) */
   const [pathInput, setPathInput] = useState("");
   const [path, setPath] = useState("");
-  const [exclude, setExclude] = useState(() => loadExclude(repo));
-  const [draft, setDraft] = useState(() => loadExclude(repo).join("\n"));
+  const [draft, setDraft] = useState(excludeText);
+  // Rules changed in another window: show them, unless this window's are being edited
+  const shownRules = useRef(excludeText);
+  useEffect(() => {
+    setDraft((d) => (rules(d).join("\n") === shownRules.current ? excludeText : d));
+    shownRules.current = excludeText;
+  }, [excludeText]);
   const [rulesOpen, setRulesOpen] = useState(false);
   const [data, setData] = useState<Contributions | null>(null);
   const [lines, setLines] = useState<CodeLines | null>(null);
@@ -105,12 +76,6 @@ export function StatsWindow({
   const box = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(KEY, range);
-      localStorage.setItem(ALL_KEY, allFiles ? "1" : "0");
-    } catch {
-      /* Only for this session */
-    }
     const options = { all_files: allFiles, exclude, path: path || null };
     const key = JSON.stringify(view === "contrib" ? [range, options] : options);
     if (counted.current[view] === key) {
@@ -146,8 +111,7 @@ export function StatsWindow({
   const applyRules = () => {
     const next = rules(draft);
     if (next.join("\n") === exclude.join("\n")) return;
-    saveExclude(repo, next);
-    setExclude(next);
+    setStatsExclude(repo, next);
   };
 
   /** Show a tooltip next to a mark (coordinates relative to the scrolling body) */
@@ -198,7 +162,7 @@ export function StatsWindow({
           {view === "contrib" && (
             <span className="seg" role="radiogroup" aria-label={t("时间范围")}>
               {RANGES.map((r) => (
-                <button key={r.k} type="button" role="radio" aria-checked={range === r.k} className={range === r.k ? "on" : ""} onClick={() => setRange(r.k)}>
+                <button key={r.k} type="button" role="radio" aria-checked={range === r.k} className={range === r.k ? "on" : ""} onClick={() => setStatsRange(r.k)}>
                   {r.label()}
                 </button>
               ))}
@@ -221,7 +185,7 @@ export function StatsWindow({
               <Generated
                 label={t("包括自动生成的文件")}
                 skipped={!allFiles && lines.skipped_files > 0 ? t("这次没算 {0} 个文件", num(lines.skipped_files)) : null}
-                {...{ allFiles, setAllFiles, rulesOpen, setRulesOpen, exclude, draft, setDraft, applyRules }}
+                {...{ allFiles, setAllFiles: setStatsAllFiles, rulesOpen, setRulesOpen, exclude, draft, setDraft, applyRules }}
               />
             </div>
           )}
@@ -251,7 +215,7 @@ export function StatsWindow({
                 <Generated
                   label={t("改动行数包括自动生成的文件")}
                   skipped={!allFiles && data.skipped > 0 ? t("这次没算 {0} 行", num(data.skipped)) : null}
-                  {...{ allFiles, setAllFiles, rulesOpen, setRulesOpen, exclude, draft, setDraft, applyRules }}
+                  {...{ allFiles, setAllFiles: setStatsAllFiles, rulesOpen, setRulesOpen, exclude, draft, setDraft, applyRules }}
                 />
               )}
             </div>

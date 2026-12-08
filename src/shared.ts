@@ -1,4 +1,4 @@
-// Preferences every window shares: settings, language and shortcuts. Every window is its own process, so the WebView's
+// Preferences every window shares: settings, language, shortcuts and the statistics options. Every window is its own process, so the WebView's
 // storage events never reach the others. The shell keeps a shared file that mirrors these storage keys: a change is
 // written there (shortly after, so dragging a splitter doesn't write on every pixel), and the shell tells every window
 // when the file changes; a window also checks when it gains focus or becomes visible, and once at start.

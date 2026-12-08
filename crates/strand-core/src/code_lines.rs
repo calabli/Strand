@@ -116,7 +116,13 @@ fn count_file(path: &Path, config: &Config) -> Option<(LanguageType, CodeStats)>
     }
     let lang = LanguageType::from_path(path, config)?;
     let text = std::fs::read(path).ok()?;
-    Some((lang, lang.parse_from_slice(text, config).summarise()))
+    let mut stats = lang.parse_from_slice(text, config).summarise();
+    // tokei counts the prose of "literate" languages (Markdown, plain text…) as comments; in a document the prose is
+    // the content, so it goes with code
+    if lang.is_literate() {
+        stats.code += std::mem::take(&mut stats.comments);
+    }
+    Some((lang, stats))
 }
 
 #[cfg(test)]
@@ -175,6 +181,17 @@ mod tests {
         let all = code_lines(t.path(), &StatsOptions { all_files: true, ..Default::default() }).unwrap();
         assert_eq!(lang(&all, "YAML").code, 2);
         assert_eq!(all.skipped_files, 0);
+    }
+
+    /// Prose in Markdown and plain text is content, not comments
+    #[test]
+    fn document_prose_counts_as_code() {
+        let t = repo(&[("README.md", "# Title\n\nSome prose.\n\n```rust\nfn x() {}\n```\n"), ("notes.txt", "one\n\ntwo\n")]);
+        let c = code_lines(t.path(), &StatsOptions::default()).unwrap();
+        let md = lang(&c, "Markdown");
+        assert_eq!((md.code, md.comments, md.blanks), (5, 0, 2), "{md:?}");
+        let txt = lang(&c, "Plain Text");
+        assert_eq!((txt.code, txt.comments, txt.blanks), (2, 0, 1), "{txt:?}");
     }
 
     #[test]
