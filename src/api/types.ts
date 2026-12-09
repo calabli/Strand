@@ -979,6 +979,55 @@ export interface CodeLines {
   skipped_files: number;
 }
 
+/** A function counts as too complex, too long (code lines) or with too many parameters above these */
+export interface ComplexityLimits {
+  complexity: number;
+  lines: number;
+  params: number;
+}
+
+export interface FunctionInfo {
+  path: string;
+  name: string;
+  /** Where its name is (1-based) */
+  line: number;
+  /** Code lines */
+  lines: number;
+  complexity: number;
+  params: number;
+}
+
+export interface LanguageComplexity {
+  name: string;
+  files: number;
+  functions: number;
+  complexity_sum: number;
+  /** Functions over any limit */
+  over: number;
+}
+
+/** Function complexity of the tracked files */
+export interface Complexity {
+  /** Most functions first */
+  languages: LanguageComplexity[];
+  files: number;
+  functions: number;
+  complexity_sum: number;
+  max_complexity: number;
+  max_lines: number;
+  max_params: number;
+  over_complexity: number;
+  over_lines: number;
+  over_params: number;
+  /** Functions over any limit, the most complex first (at most 1000) */
+  flagged: FunctionInfo[];
+  flagged_total: number;
+  /** Tracked files that aren't a supported language, or are too large */
+  other_files: number;
+  /** Generated files left out */
+  skipped_files: number;
+}
+
 /** Repository size (bytes) for maintenance */
 export interface RepoSize {
   git_dir: number;

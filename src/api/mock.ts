@@ -1,7 +1,7 @@
 // Sample data for the browser preview. Only used when running without Tauri.
 
 import { authorRule } from "./authorRule";
-import type { RebasePlan, CheckKind, CheckRun, ChecksConfig, ChecksInfo, Commit, GitInfo, GraphRow, LogAuthor, LogFilter, LogPage, LogSort, OpInfo, OpKind, OpList, RepoState, Submodule, MergedBranch, Hosting, PullRequest, Checks, Contributions, RepoSize, StatsOptions } from "./types";
+import type { RebasePlan, CheckKind, CheckRun, ChecksConfig, ChecksInfo, Commit, GitInfo, GraphRow, LogAuthor, LogFilter, LogPage, LogSort, OpInfo, OpKind, OpList, RepoState, Submodule, MergedBranch, Hosting, PullRequest, Checks, Contributions, RepoSize, StatsOptions, Complexity, ComplexityLimits, FunctionInfo, LanguageComplexity } from "./types";
 
 const delay = <T,>(v: T) => new Promise<T>((r) => setTimeout(() => r(v), 60));
 
@@ -1265,6 +1265,50 @@ export const codeLines = (options: StatsOptions = {}) => {
   });
   languages.sort((a, b) => b.code + b.comments + b.blanks - (a.code + a.comments + a.blanks));
   return delay({ languages, total, other_files: Math.round(37 * share), skipped_files: options.all_files ? 0 : 2 + (options.exclude?.length ?? 0) });
+};
+
+export const complexity = (options: StatsOptions = {}, limits: ComplexityLimits) => {
+  // A made-up repository: a few known functions over the limits, plenty of small ones
+  const known: FunctionInfo[] = [
+    { path: "src/App.tsx", name: "App", line: 113, lines: 2398, complexity: 431, params: 0 },
+    { path: "src/components/DiffView.tsx", name: "DiffView", line: 169, lines: 572, complexity: 188, params: 1 },
+    { path: "crates/core/src/graph/layout.rs", name: "assign_lanes", line: 42, lines: 164, complexity: 37, params: 4 },
+    { path: "crates/core/src/remote.rs", name: "push_with_lease", line: 310, lines: 96, complexity: 18, params: 7 },
+    { path: "src/api/commands.ts", name: "call", line: 60, lines: 28, complexity: 6, params: 3 },
+    { path: "server/handler.go", name: "ServeHTTP", line: 21, lines: 74, complexity: 14, params: 2 },
+    { path: "server/handler.go", name: "parseQuery", line: 120, lines: 31, complexity: 9, params: 6 },
+    { path: "tools/gen.py", name: "render_table", line: 8, lines: 88, complexity: 12, params: 5 },
+  ];
+  const share = options.path ? 0.3 : 1;
+  const fns = options.path ? known.filter((f) => f.path.startsWith(options.path!.replace(/^\//, ""))) : known;
+  const over = (f: FunctionInfo) => f.complexity > limits.complexity || f.lines > limits.lines || f.params > limits.params;
+  const flagged = fns.filter(over).sort((a, b) => b.complexity - a.complexity || b.lines - a.lines);
+  const languages: LanguageComplexity[] = [
+    { name: "TypeScript", files: 212, functions: 1840, complexity_sum: 6900, over: 0 },
+    { name: "Rust", files: 96, functions: 1210, complexity_sum: 3990, over: 0 },
+    { name: "Go", files: 41, functions: 380, complexity_sum: 1250, over: 0 },
+    { name: "Python", files: 6, functions: 44, complexity_sum: 130, over: 0 },
+  ].map((l) => ({ ...l, files: Math.max(1, Math.round(l.files * share)), functions: Math.round(l.functions * share), complexity_sum: Math.round(l.complexity_sum * share) }));
+  const langOf = (p: string) => (p.endsWith(".rs") ? "Rust" : p.endsWith(".go") ? "Go" : p.endsWith(".py") ? "Python" : "TypeScript");
+  for (const f of flagged) languages.find((l) => l.name === langOf(f.path))!.over++;
+  const sum = (k: keyof LanguageComplexity) => languages.reduce((s, l) => s + (l[k] as number), 0);
+  const max = (k: "complexity" | "lines" | "params") => Math.max(0, ...fns.map((f) => f[k]));
+  return delay<Complexity>({
+    languages: languages.filter((l) => l.functions > 0),
+    files: sum("files"),
+    functions: sum("functions"),
+    complexity_sum: sum("complexity_sum"),
+    max_complexity: max("complexity"),
+    max_lines: max("lines"),
+    max_params: max("params"),
+    over_complexity: fns.filter((f) => f.complexity > limits.complexity).length,
+    over_lines: fns.filter((f) => f.lines > limits.lines).length,
+    over_params: fns.filter((f) => f.params > limits.params).length,
+    flagged,
+    flagged_total: flagged.length,
+    other_files: Math.round(52 * share),
+    skipped_files: options.all_files ? 0 : 2 + (options.exclude?.length ?? 0),
+  });
 };
 
 export const contributions = (since: number | null, options: StatsOptions = {}) => {

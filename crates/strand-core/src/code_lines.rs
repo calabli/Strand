@@ -53,8 +53,8 @@ pub struct CodeLines {
     pub skipped_files: u64,
 }
 
-/// Count the tracked files (only those under `opts.path` if given)
-pub fn code_lines(dir: &Path, opts: &StatsOptions) -> Result<CodeLines> {
+/// The tracked files to count (only those under `opts.path` if given), and how many generated ones were left out
+pub(crate) fn tracked_files(dir: &Path, opts: &StatsOptions) -> Result<(Vec<String>, u64)> {
     let spec = path_spec(opts)?;
     let mut args = vec!["ls-files", "-z", "--cached"];
     if let Some(spec) = &spec {
@@ -72,7 +72,12 @@ pub fn code_lines(dir: &Path, opts: &StatsOptions) -> Result<CodeLines> {
         paths.retain(|p| !marks.get(p).copied().unwrap_or_else(|| is_generated(p)));
         skipped_files = (before - paths.len()) as u64;
     }
+    Ok((paths, skipped_files))
+}
 
+/// Count the tracked files (only those under `opts.path` if given)
+pub fn code_lines(dir: &Path, opts: &StatsOptions) -> Result<CodeLines> {
+    let (paths, skipped_files) = tracked_files(dir, opts)?;
     let config = Config::default();
     let (by_lang, other_files) = paths
         .par_iter()

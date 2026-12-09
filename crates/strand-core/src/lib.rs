@@ -25,6 +25,7 @@ pub mod line_rollback;
 pub mod hosting;
 pub mod stats;
 pub mod code_lines;
+pub mod complexity;
 pub mod maintenance;
 mod markdown;
 pub mod hooks;

@@ -1,7 +1,9 @@
 // Statistics window preferences, shared with the other windows (shared.ts) like settings: the period of the
-// contributions view, whether generated files count, and own patterns of generated files per repository.
+// contributions view, whether generated files count, own patterns of generated files per repository, and the limits of
+// the function complexity view.
 
 import { useEffect, useState } from "react";
+import type { ComplexityLimits } from "./api/types";
 import { publish, share } from "./shared";
 
 export type Range = "30" | "90" | "365" | "all";
@@ -10,7 +12,10 @@ const RANGE_KEY = "strand.statsRange";
 const ALL_KEY = "strand.statsAllFiles";
 /** Own patterns of files whose lines aren't counted, per repository: { [repository path]: patterns } */
 const EXCLUDE_KEY = "strand.statsExclude";
-const DEFAULTS: Record<string, string> = { [RANGE_KEY]: "365", [ALL_KEY]: "0", [EXCLUDE_KEY]: "{}" };
+/** Function complexity limits: { complexity, lines, params } */
+const LIMITS_KEY = "strand.statsLimits";
+export const DEFAULT_LIMITS: ComplexityLimits = { complexity: 10, lines: 80, params: 5 };
+const DEFAULTS: Record<string, string> = { [RANGE_KEY]: "365", [ALL_KEY]: "0", [EXCLUDE_KEY]: "{}", [LIMITS_KEY]: JSON.stringify(DEFAULT_LIMITS) };
 
 const listeners = new Set<() => void>();
 const changed = () => listeners.forEach((f) => f());
@@ -40,7 +45,7 @@ function set(key: string, value: string) {
   changed();
 }
 
-for (const key of [RANGE_KEY, ALL_KEY, EXCLUDE_KEY]) share(key, () => read(key), (v) => store(key, v) && changed());
+for (const key of [RANGE_KEY, ALL_KEY, EXCLUDE_KEY, LIMITS_KEY]) share(key, () => read(key), (v) => store(key, v) && changed());
 
 const RANGES: Range[] = ["30", "90", "365", "all"];
 
@@ -73,6 +78,28 @@ export function setStatsExclude(repo: string, patterns: string[]) {
   else delete all[repo];
   set(EXCLUDE_KEY, JSON.stringify(all));
 }
+
+/** A limit as typed: a whole number from 1 to 100000, else null */
+export function limitValue(v: unknown): number | null {
+  const n = typeof v === "string" ? Number(v.trim()) : v;
+  return typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= 100000 ? n : null;
+}
+
+export function statsLimits(): ComplexityLimits {
+  let v: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(read(LIMITS_KEY));
+    if (parsed && typeof parsed === "object") v = parsed;
+  } catch {
+    /* The defaults */
+  }
+  return {
+    complexity: limitValue(v.complexity) ?? DEFAULT_LIMITS.complexity,
+    lines: limitValue(v.lines) ?? DEFAULT_LIMITS.lines,
+    params: limitValue(v.params) ?? DEFAULT_LIMITS.params,
+  };
+}
+export const setStatsLimits = (l: ComplexityLimits) => set(LIMITS_KEY, JSON.stringify(l));
 
 /** Re-render on any change of these preferences, here or in another window */
 export function useStatsPrefs() {

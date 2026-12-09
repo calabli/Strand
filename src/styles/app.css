@@ -1438,6 +1438,14 @@ mark.find.find-cur { outline: 2px solid var(--accent); outline-offset: 0; }
 .stats-langs td.stats-share .stats-bar { max-width: calc(100% - 110px); }
 .stats-langs tfoot td { font-weight: 600; border-bottom: 0; }
 .stats-sub { margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stats-funcs { table-layout: fixed; }
+.stats-funcs th:nth-child(1) { width: 26%; }
+.stats-funcs th:nth-child(n + 3) { width: 11%; }
+.stats-funcs td { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stats-funcs th .linklike { color: inherit; font-weight: inherit; }
+.stats-over { color: var(--danger); font-weight: 600; }
+.stats-limits { gap: 4px 12px; }
+.stats-limits input { width: 64px; margin-left: 4px; }
 .stats-bar { position: absolute; left: 8px; top: 50%; height: 6px; margin-top: -3px; max-width: calc(100% - 90px); border-radius: 3px; background: color-mix(in srgb, var(--accent) 35%, transparent); }
 .stats-who { display: flex; align-items: center; gap: 8px; border: 0; background: none; padding: 2px 4px; margin: -2px -4px; border-radius: 6px; color: inherit; text-align: left; min-width: 0; max-width: 360px; }
 .stats-who:hover { background: var(--hover); }

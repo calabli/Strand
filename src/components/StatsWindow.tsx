@@ -3,18 +3,32 @@
 //   of authors. Clicking an author filters the log to them. One series per chart, in the accent color; magnitude in the
 //   heat map is one hue from light to dark.
 // - lines of code by language in the working tree: code, comment and blank lines per language, and their totals.
-// Both share the folder filter and the rules for generated files.
+// - function complexity in the working tree: cyclomatic complexity, length and parameters of each function, the ones over
+//   the limits listed (clicking one opens the file at it), and a summary per language.
+// All three share the folder filter and the rules for generated files.
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, errOf } from "../api/commands";
-import type { AuthorStats, CodeLines, Contributions } from "../api/types";
+import type { AuthorStats, CodeLines, Complexity, ComplexityLimits, Contributions, FunctionInfo } from "../api/types";
 import { Avatar } from "./Detail";
 import { useReturnFocus } from "./focus";
 import { formatTime } from "./format";
 import { t, tr } from "../i18n";
-import { type Range, setStatsAllFiles, setStatsExclude, setStatsRange, statsAllFiles, statsExclude, statsRange, useStatsPrefs } from "../statsPrefs";
+import {
+  type Range,
+  limitValue,
+  setStatsAllFiles,
+  setStatsExclude,
+  setStatsLimits,
+  setStatsRange,
+  statsAllFiles,
+  statsExclude,
+  statsLimits,
+  statsRange,
+  useStatsPrefs,
+} from "../statsPrefs";
 
-export type StatsView = "contrib" | "lines";
+export type StatsView = "contrib" | "lines" | "complexity";
 const RANGES: { k: Range; label: () => string }[] = [
   { k: "30", label: () => t("30 天") },
   { k: "90", label: () => t("90 天") },
@@ -40,12 +54,15 @@ export function StatsWindow({
   view: initialView,
   onClose,
   onAuthor,
+  onOpenFile,
 }: {
   repo: string;
   branch: string;
   view: StatsView;
   onClose: () => void;
   onAuthor: (a: AuthorStats) => void;
+  /** Open a file at a line (a function in the complexity view) */
+  onOpenFile: (path: string, line: number) => void;
 }) {
   useReturnFocus();
   const [view, setView] = useState<StatsView>(initialView);
@@ -55,6 +72,8 @@ export function StatsWindow({
   const allFiles = statsAllFiles();
   const excludeText = statsExclude(repo).join("\n");
   const exclude = useMemo(() => (excludeText ? excludeText.split("\n") : []), [excludeText]);
+  const limitsKey = JSON.stringify(statsLimits());
+  const limits = useMemo<ComplexityLimits>(() => JSON.parse(limitsKey), [limitsKey]);
   /** Only this folder or file: what's typed, and what's counted (after a pause in typing, or Enter) */
   const [pathInput, setPathInput] = useState("");
   const [path, setPath] = useState("");
@@ -68,16 +87,17 @@ export function StatsWindow({
   const [rulesOpen, setRulesOpen] = useState(false);
   const [data, setData] = useState<Contributions | null>(null);
   const [lines, setLines] = useState<CodeLines | null>(null);
+  const [cx, setCx] = useState<Complexity | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   /** What each view's data was counted for: switching views doesn't count again unless something changed */
-  const counted = useRef<Record<StatsView, string | null>>({ contrib: null, lines: null });
+  const counted = useRef<Record<StatsView, string | null>>({ contrib: null, lines: null, complexity: null });
   const [tip, setTip] = useState<Tip | null>(null);
   const box = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const options = { all_files: allFiles, exclude, path: path || null };
-    const key = JSON.stringify(view === "contrib" ? [range, options] : options);
+    const key = JSON.stringify(view === "contrib" ? [range, options] : view === "complexity" ? [limits, options] : options);
     if (counted.current[view] === key) {
       setLoading(false);
       setError(null);
@@ -94,13 +114,15 @@ export function StatsWindow({
     if (view === "contrib") {
       const since = range === "all" ? null : Math.floor(Date.now() / 1000) - Number(range) * 86400;
       api.contributions(since, options).then((d) => live && (setData(d), done()), fail);
+    } else if (view === "complexity") {
+      api.complexity(options, limits).then((d) => live && (setCx(d), done()), fail);
     } else {
       api.codeLines(options).then((d) => live && (setLines(d), done()), fail);
     }
     return () => {
       live = false;
     };
-  }, [view, range, allFiles, exclude, path]);
+  }, [view, range, allFiles, exclude, path, limits]);
 
   useEffect(() => {
     const id = setTimeout(() => setPath(pathInput.trim()), 400);
@@ -131,7 +153,7 @@ export function StatsWindow({
 
   return (
     <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal stats-win" role="dialog" aria-modal="true" aria-label={view === "lines" ? t("代码行数") : t("贡献统计")} onKeyDown={(e) => e.key === "Escape" && onClose()}>
+      <div className="modal stats-win" role="dialog" aria-modal="true" aria-label={view === "lines" ? t("代码行数") : view === "complexity" ? t("函数复杂度") : t("贡献统计")} onKeyDown={(e) => e.key === "Escape" && onClose()}>
         <div className="stats-head">
           <span className="seg stats-views" role="radiogroup" aria-label={t("统计什么")}>
             <button type="button" role="radio" aria-checked={view === "contrib"} className={view === "contrib" ? "on" : ""} onClick={() => setView("contrib")}>
@@ -139,6 +161,9 @@ export function StatsWindow({
             </button>
             <button type="button" role="radio" aria-checked={view === "lines"} className={view === "lines" ? "on" : ""} onClick={() => setView("lines")}>
               {t("代码行数")}
+            </button>
+            <button type="button" role="radio" aria-checked={view === "complexity"} className={view === "complexity" ? "on" : ""} onClick={() => setView("complexity")}>
+              {t("函数复杂度")}
             </button>
           </span>
           {view === "contrib" && <span className="dim small mono">{branch}</span>}
@@ -174,7 +199,22 @@ export function StatsWindow({
         </div>
         <div className="stats-body" ref={box} onScroll={hide} aria-busy={loading}>
           {error && <p className="err">{tr(error)}</p>}
-          {!(view === "contrib" ? data : lines) && !error && <p className="dim">{t("正在统计…")}</p>}
+          {!(view === "contrib" ? data : view === "complexity" ? cx : lines) && !error && <p className="dim">{t("正在统计…")}</p>}
+          {view === "complexity" && cx && (
+            <div className={loading ? "stats-stale" : ""}>
+              <Functions data={cx} limits={limits} path={path} onOpen={onOpenFile} />
+              <Limits limits={limits} />
+              <p className="dim small stats-note">
+                {t("按语法规则估算，支持 C、C++、C#、Java、JavaScript、TypeScript、Go、Rust、Kotlin、Swift、PHP、Dart 和 Python。圈复杂度从 1 起，每个 if、循环、case、catch、&&、||、三元运算各加 1；行数只算代码行，不含空行和注释；匿名的回调函数算在外层函数里。")}
+                {cx.other_files > 0 && " " + t("另有 {0} 个文件不是支持的语言，没算。", num(cx.other_files))}
+              </p>
+              <Generated
+                label={t("包括自动生成的文件")}
+                skipped={!allFiles && cx.skipped_files > 0 ? t("这次没算 {0} 个文件", num(cx.skipped_files)) : null}
+                {...{ allFiles, setAllFiles: setStatsAllFiles, rulesOpen, setRulesOpen, exclude, draft, setDraft, applyRules }}
+              />
+            </div>
+          )}
           {view === "lines" && lines && (
             <div className={loading ? "stats-stale" : ""}>
               <Languages data={lines} path={path} />
@@ -369,6 +409,154 @@ function Languages({ data, path }: { data: CodeLines; path: string }) {
         </tfoot>
       </table>
     </>
+  );
+}
+
+type SortKey = "complexity" | "lines" | "params";
+const SHOWN = 100;
+
+/** Function complexity: totals against the limits, the functions over them, and a summary per language */
+function Functions({ data, limits, path, onOpen }: { data: Complexity; limits: ComplexityLimits; path: string; onOpen: (path: string, line: number) => void }) {
+  const [sort, setSort] = useState<SortKey>("complexity");
+  const [all, setAll] = useState(false);
+  const avg = (sum: number, n: number) => (n ? (sum / n).toFixed(1) : "—");
+  const rows = useMemo(() => {
+    const order: SortKey[] = [sort, ...(["complexity", "lines", "params"] as SortKey[]).filter((k) => k !== sort)];
+    return [...data.flagged].sort((a, b) => {
+      for (const k of order) if (a[k] !== b[k]) return b[k] - a[k];
+      return a.path.localeCompare(b.path) || a.line - b.line;
+    });
+  }, [data.flagged, sort]);
+  if (!data.functions) {
+    return <p className="dim stats-empty">{path ? t("{0} 里没有找到函数", path) : t("仓库里没有找到函数")}</p>;
+  }
+  const list = all ? rows : rows.slice(0, SHOWN);
+  const over = (f: FunctionInfo, k: SortKey) => f[k] > limits[k];
+  const head = (k: SortKey, label: string) => (
+    <th className="num" aria-sort={sort === k ? "descending" : "none"}>
+      <button type="button" className="linklike" onClick={() => setSort(k)}>
+        {label}
+        {sort === k ? " ↓" : ""}
+      </button>
+    </th>
+  );
+  return (
+    <>
+      <div className="stats-tiles">
+        <Tile label={t("函数")} value={num(data.functions)} sub={t("{0} 个文件 · 平均圈复杂度 {1}", num(data.files), avg(data.complexity_sum, data.functions))} />
+        <Tile label={t("圈复杂度超过 {0}", limits.complexity)} value={num(data.over_complexity)} sub={t("最高 {0}", num(data.max_complexity))} />
+        <Tile label={t("超过 {0} 行", limits.lines)} value={num(data.over_lines)} sub={t("最长 {0} 行", num(data.max_lines))} />
+        <Tile label={t("参数超过 {0} 个", limits.params)} value={num(data.over_params)} sub={t("最多 {0} 个", num(data.max_params))} />
+      </div>
+      <h3>
+        {t("超过上限的函数")}
+        {data.flagged_total > 0 && <span className="dim small"> {num(data.flagged_total)}</span>}
+      </h3>
+      {!rows.length ? (
+        <p className="dim">{t("没有超过上限的函数")}</p>
+      ) : (
+        <table className="stats-authors stats-langs stats-funcs">
+          <thead>
+            <tr>
+              <th>{t("函数")}</th>
+              <th>{t("位置")}</th>
+              {head("complexity", t("圈复杂度"))}
+              {head("lines", t("行数"))}
+              {head("params", t("参数"))}
+            </tr>
+          </thead>
+          <tbody>
+            {list.map((f) => (
+              <tr key={`${f.path}:${f.line}:${f.name}`}>
+                <td>
+                  <button type="button" className="linklike mono" title={t("打开 {0} 第 {1} 行", f.path, f.line)} onClick={() => onOpen(f.path, f.line)}>
+                    {f.name}
+                  </button>
+                </td>
+                <td className="dim mono stats-path-cell" title={`${f.path}:${f.line}`}>
+                  {f.path}:{f.line}
+                </td>
+                {(["complexity", "lines", "params"] as SortKey[]).map((k) => (
+                  <td key={k} className={"num mono" + (over(f, k) ? " stats-over" : "")}>
+                    {num(f[k])}
+                  </td>
+                ))}
+              </tr>
+            ))}
+            {!all && rows.length > SHOWN && (
+              <tr>
+                <td colSpan={5}>
+                  <button type="button" className="btn sm" onClick={() => setAll(true)}>
+                    {t("显示全部 {0} 个", num(rows.length))}
+                  </button>
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      )}
+      {data.flagged_total > data.flagged.length && <p className="dim small">{t("只列出最复杂的 {0} 个", num(data.flagged.length))}</p>}
+      <h3>{t("各语言")}</h3>
+      <table className="stats-authors stats-langs">
+        <thead>
+          <tr>
+            <th>{t("语言")}</th>
+            <th className="num">{t("文件数")}</th>
+            <th className="num">{t("函数")}</th>
+            <th className="num">{t("平均圈复杂度")}</th>
+            <th className="num">{t("超过上限")}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {data.languages.map((l) => (
+            <tr key={l.name}>
+              <td>{l.name}</td>
+              <td className="num mono">{num(l.files)}</td>
+              <td className="num mono">{num(l.functions)}</td>
+              <td className="num mono">{avg(l.complexity_sum, l.functions)}</td>
+              <td className={"num mono" + (l.over ? " stats-over" : "")}>{num(l.over)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </>
+  );
+}
+
+/** The three limits, changed when a field is left or Enter is pressed; shared with the other windows */
+function Limits({ limits }: { limits: ComplexityLimits }) {
+  const fields: { k: SortKey; label: string }[] = [
+    { k: "complexity", label: t("圈复杂度") },
+    { k: "lines", label: t("函数行数") },
+    { k: "params", label: t("参数个数") },
+  ];
+  const [text, setText] = useState<Record<SortKey, string>>(() => ({ complexity: String(limits.complexity), lines: String(limits.lines), params: String(limits.params) }));
+  useEffect(() => setText({ complexity: String(limits.complexity), lines: String(limits.lines), params: String(limits.params) }), [limits]);
+  const commit = (k: SortKey) => {
+    const v = limitValue(text[k]);
+    if (v === null) setText((x) => ({ ...x, [k]: String(limits[k]) }));
+    else if (v !== limits[k]) setStatsLimits({ ...limits, [k]: v });
+  };
+  return (
+    <div className="dim small stats-note stats-lines stats-limits">
+      <span>{t("上限：")}</span>
+      {fields.map(({ k, label }) => (
+        <label key={k}>
+          {label}{" "}
+          <input
+            type="number"
+            min={1}
+            max={100000}
+            step={1}
+            value={text[k]}
+            onChange={(e) => setText((x) => ({ ...x, [k]: e.target.value }))}
+            onBlur={() => commit(k)}
+            onKeyDown={(e) => e.key === "Enter" && commit(k)}
+          />
+        </label>
+      ))}
+      <span>{t("超过的算超标（行数只算代码行）")}</span>
+    </div>
   );
 }
 

@@ -5,7 +5,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import type {
-  Contributions, CodeLines,
+  Contributions, CodeLines, Complexity, ComplexityLimits,
   StatsOptions,
   DirEntry,
   SparseState,
@@ -261,6 +261,8 @@ export const api = {
   contributions: (since: number | null, options: StatsOptions = {}): Promise<Contributions> =>
     inTauri ? call("contributions", { since, options }) : mock.contributions(since, options),
   codeLines: (options: StatsOptions = {}): Promise<CodeLines> => (inTauri ? call("code_lines", { options }) : mock.codeLines(options)),
+  complexity: (options: StatsOptions = {}, limits: ComplexityLimits): Promise<Complexity> =>
+    inTauri ? call("complexity", { options, limits }) : mock.complexity(options, limits),
   /** Where origin is hosted; null when it isn't GitHub or GitLab */
   hostingInfo: (): Promise<Hosting | null> => (inTauri ? call("hosting_info") : mock.hostingInfo()),
   hostingSetToken: (token: string): Promise<void> => (inTauri ? call("hosting_set_token", { token }) : mock.hostingSetToken(token)),

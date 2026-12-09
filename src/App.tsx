@@ -1619,6 +1619,7 @@ export default function App() {
       { id: "notes", section: v, icon: COMMIT_ICONS.history, label: t("通知记录…"), run: () => setHistoryOpen(true) },
       { id: "stats", section: m, icon: COMMIT_ICONS.history, label: t("贡献统计…"), run: () => setStatsOpen("contrib") },
       { id: "code-lines", section: m, icon: COMMIT_ICONS.history, label: t("代码行数：按语言统计代码、注释和空行…"), run: () => setStatsOpen("lines") },
+      { id: "complexity", section: m, icon: COMMIT_ICONS.history, label: t("函数复杂度：圈复杂度、超大函数和参数个数…"), run: () => setStatsOpen("complexity") },
       { id: "sparse", section: m, icon: COMMIT_ICONS.folder, label: t("稀疏检出：只检出需要的目录…"), run: () => setSparseOpen(true) },
       { id: "preview-plugins", section: v, icon: COMMIT_ICONS.gear, label: t("预览插件…"), run: () => setPluginsOpen(true) },
       { id: "hooks", section: m, icon: COMMIT_ICONS.gear, label: t("Git 钩子（pre-commit 等）…"), run: () => setHooksOpen(true) },
@@ -2651,6 +2652,10 @@ export default function App() {
             setStatsOpen(null);
             setTab("log");
             setUi((u) => ({ ...u, authors: [{ name: a.name, email: a.email, count: a.commits }], authorRule: null }));
+          }}
+          onOpenFile={(p, line) => {
+            setStatsOpen(null);
+            openFile(p, { line, rev: null });
           }}
         />
       )}

@@ -837,6 +837,21 @@ async fn code_lines(state: State<'_, AppState>, options: Option<strand_core::sta
         .map_err(|e| CoreError::git("后台任务异常结束", e))?
 }
 
+/// Function complexity: cyclomatic complexity, code lines and parameters per function, those over the limits listed
+#[tauri::command]
+async fn complexity(
+    state: State<'_, AppState>,
+    options: Option<strand_core::stats::StatsOptions>,
+    limits: Option<strand_core::complexity::ComplexityLimits>,
+) -> CmdResult<strand_core::complexity::Complexity> {
+    let path = repo_path(&state)?;
+    let options = options.unwrap_or_default();
+    let limits = limits.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || strand_core::complexity::complexity(&path, &options, limits))
+        .await
+        .map_err(|e| CoreError::git("后台任务异常结束", e))?
+}
+
 /// How big the repository is (objects, packs, what gc would clean, LFS, Strand's own data)
 #[tauri::command]
 async fn repo_size(state: State<'_, AppState>) -> CmdResult<strand_core::maintenance::RepoSize> {
@@ -2441,6 +2456,7 @@ pub fn run(adopted: Option<u128>) {
             merged_branches,
             contributions,
             code_lines,
+            complexity,
             sparse_state,
             sparse_dirs,
             sparse_set,

@@ -78,3 +78,18 @@ describe("statistics preferences", () => {
     expect(p.statsExclude("/r")).toEqual([]);
   });
 });
+
+describe("complexity limits", () => {
+  beforeEach(() => vi.useFakeTimers());
+  it("default, keep what's valid and share changes", async () => {
+    localStorage.setItem("strand.statsLimits", JSON.stringify({ complexity: 0, lines: 120, params: "x" }));
+    const p = await load();
+    expect(p.statsLimits()).toEqual({ complexity: 10, lines: 120, params: 5 });
+    p.setStatsLimits({ complexity: 15, lines: 100, params: 7 });
+    await settle(200);
+    expect(JSON.parse(file["strand.statsLimits"])).toEqual({ complexity: 15, lines: 100, params: 7 });
+    expect(p.limitValue(" 12 ")).toBe(12);
+    expect(p.limitValue("1.5")).toBeNull();
+    expect(p.limitValue("")).toBeNull();
+  });
+});
