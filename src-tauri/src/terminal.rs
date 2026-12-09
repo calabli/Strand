@@ -32,6 +32,16 @@ struct Term {
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     killer: Box<dyn ChildKiller + Send + Sync>,
+    /// The shell's process id
+    pid: Option<u32>,
+}
+
+/// A terminal running a program (not just the shell waiting at its prompt)
+#[derive(Clone, Serialize)]
+pub struct Busy {
+    pub id: u32,
+    /// The program's name, e.g. "node" or "vim"
+    pub name: String,
 }
 
 #[derive(Default)]
@@ -57,7 +67,8 @@ impl Terminals {
         let mut reader = pair.master.try_clone_reader().map_err(|e| fail(Box::new(e)))?;
         let writer = pair.master.take_writer().map_err(|e| fail(Box::new(e)))?;
         let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
-        self.lock().insert(id, Term { master: pair.master, writer, killer: child.clone_killer() });
+        let pid = child.process_id();
+        self.lock().insert(id, Term { master: pair.master, writer, killer: child.clone_killer(), pid });
 
         // Reader: forward output until the pseudo terminal closes
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
@@ -116,6 +127,87 @@ impl Terminals {
             let _ = t.killer.kill();
         }
     }
+}
+
+impl Terminals {
+    /// Terminals whose shell is running a program, so closing them would end it: asked before closing a terminal,
+    /// the window or quitting. On Unix that's a foreground process group other than the shell's;
+    /// on Windows a process started by the shell (one query for all terminals).
+    pub fn busy(&self) -> Vec<Busy> {
+        #[cfg(unix)]
+        {
+            let fg: Vec<(u32, i32)> = self
+                .lock()
+                .iter()
+                .filter_map(|(&id, t)| {
+                    let g = t.master.process_group_leader()?;
+                    (t.pid != Some(g as u32) && g > 0).then_some((id, g))
+                })
+                .collect();
+            let mut out: Vec<Busy> = fg.into_iter().map(|(id, g)| Busy { id, name: process_name(g as u32) }).collect();
+            out.sort_by_key(|b| b.id);
+            out
+        }
+        #[cfg(windows)]
+        {
+            let shells: Vec<(u32, u32)> = self.lock().iter().filter_map(|(&id, t)| Some((id, t.pid?))).collect();
+            if shells.is_empty() {
+                return Vec::new();
+            }
+            let mut out: Vec<Busy> = Vec::new();
+            for (ppid, name) in child_processes(&shells.iter().map(|&(_, p)| p).collect::<Vec<_>>()) {
+                if let Some(&(id, _)) = shells.iter().find(|&&(_, p)| p == ppid)
+                    && !out.iter().any(|b| b.id == id)
+                {
+                    out.push(Busy { id, name });
+                }
+            }
+            out.sort_by_key(|b| b.id);
+            out
+        }
+    }
+}
+
+/// A process's name without its folder (its id when it can't be read)
+#[cfg(unix)]
+fn process_name(pid: u32) -> String {
+    std::process::Command::new("ps")
+        .args(["-o", "comm=", "-p", &pid.to_string()])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.rsplit('/').next().unwrap_or(&s).trim_start_matches('-').to_string())
+        .unwrap_or_else(|| pid.to_string())
+}
+
+/// (parent id, name) of the processes whose parent is one of `parents`, leaving out console hosts
+#[cfg(windows)]
+fn child_processes(parents: &[u32]) -> Vec<(u32, String)> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let filter = parents.iter().map(|p| format!("ParentProcessId={p}")).collect::<Vec<_>>().join(" OR ");
+    let script = format!("Get-CimInstance Win32_Process -Filter '{filter}' | ForEach-Object {{ \"$($_.ParentProcessId) $($_.Name)\" }}");
+    let Ok(out) = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let (ppid, name) = l.trim().split_once(' ')?;
+            let ppid: u32 = ppid.parse().ok()?;
+            let name = name.trim();
+            let lower = name.to_ascii_lowercase();
+            if lower == "conhost.exe" || lower == "openconsole.exe" {
+                return None;
+            }
+            Some((ppid, name.trim_end_matches(".exe").to_string()))
+        })
+        .collect()
 }
 
 fn gone() -> CoreError {
@@ -244,6 +336,21 @@ mod tests {
         });
         let id = terms.open(&dir, 80, 24, channel).unwrap();
         terms.resize(id, 100, 30).unwrap();
+        // At the prompt it isn't busy; while `sleep` runs it is
+        let wait_for = |want: bool| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while std::time::Instant::now() < end {
+                let b = terms.busy();
+                if b.iter().any(|b| b.id == id && b.name == "sleep") == want {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            false
+        };
+        terms.write(id, "sleep 2\n").unwrap();
+        assert!(wait_for(true), "sleep never showed as busy");
+        assert!(wait_for(false), "still busy after sleep ended");
         terms.write(id, "pwd; exit 3\n").unwrap();
         let mut out = String::new();
         let mut code = None;

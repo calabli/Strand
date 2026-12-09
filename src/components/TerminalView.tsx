@@ -1,5 +1,6 @@
 // Built-in terminal: the user's shell (zsh, bash, PowerShell…) in pseudo terminals, started in the repository folder.
-// - Several terminals as tabs; + opens another, ⌘W (Ctrl+W) or the × closes one. Switching away keeps them running.
+// - Several terminals as tabs; + opens another, ⌘W (Ctrl+Shift+W on Windows and Linux) or the × closes one, asking first
+//   when a program is running in it. Switching away keeps them running.
 // - When a shell ends, the pane says so and Enter starts a new one in its place.
 // - Keys typed in the terminal go to the shell: on Windows and Linux Ctrl combos aren't taken by Strand's shortcuts
 //   (Ctrl+C with a selection copies, Ctrl+V and Ctrl+Shift+V paste); on macOS ⌘ shortcuts stay Strand's.
@@ -28,7 +29,15 @@ type Tab = { key: number; title: string | null };
 const PLUS = "M7 2.5v9M2.5 7h9";
 const CLOSE = "M3.5 3.5l7 7M10.5 3.5l-7 7";
 
-export const TerminalView = forwardRef<TerminalHandle, { visible: boolean; onExternal: () => void }>(function TerminalView({ visible, onExternal }, ref) {
+export const TerminalView = forwardRef<
+  TerminalHandle,
+  {
+    visible: boolean;
+    onExternal: () => void;
+    /** Ask before ending the programs running in a terminal being closed; resolves true to go ahead */
+    confirmEnd: (names: string[]) => Promise<boolean>;
+  }
+>(function TerminalView({ visible, onExternal, confirmEnd }, ref) {
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [active, setActive] = useState<number | null>(null);
   const next = useRef(0);
@@ -41,20 +50,31 @@ export const TerminalView = forwardRef<TerminalHandle, { visible: boolean; onExt
   };
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
-  const close = (key: number) => {
+  const remove = (key: number) => {
     const ts = tabsRef.current;
     const i = ts.findIndex((x) => x.key === key);
+    if (i < 0) return;
     const rest = ts.filter((x) => x.key !== key);
     tabsRef.current = rest;
     setTabs(rest);
     setActive((a) => (a === key ? (rest[Math.min(i, rest.length - 1)]?.key ?? null) : a));
+  };
+  /** Close a terminal, asking first when its shell is running a program */
+  const close = async (key: number) => {
+    const id = panes.current.get(key)?.id();
+    if (id != null) {
+      const busy = await api.termBusy().catch(() => []);
+      const mine = busy.filter((b) => b.id === id);
+      if (mine.length && !(await confirmEnd(mine.map((b) => b.name)))) return;
+    }
+    remove(key);
   };
   const activeRef = useRef(active);
   activeRef.current = active;
   useImperativeHandle(ref, () => ({
     closeActive: () => {
       if (activeRef.current === null) return false;
-      close(activeRef.current);
+      void close(activeRef.current);
       return true;
     },
   }));
@@ -79,7 +99,7 @@ export const TerminalView = forwardRef<TerminalHandle, { visible: boolean; onExt
               <button type="button" className="term-tab-name" title={label(x, i)} onClick={() => setActive(x.key)}>
                 {label(x, i)}
               </button>
-              <button type="button" className="ib term-tab-x" title={t("关闭终端")} aria-label={t("关闭终端")} onClick={() => close(x.key)}>
+              <button type="button" className="ib term-tab-x" title={t("关闭终端")} aria-label={t("关闭终端")} onClick={() => void close(x.key)}>
                 <MenuIcon d={CLOSE} />
               </button>
             </div>
@@ -113,13 +133,18 @@ export const TerminalView = forwardRef<TerminalHandle, { visible: boolean; onExt
             else panes.current.delete(x.key);
           }}
           onTitle={(title) => setTabs((ts) => ts.map((y) => (y.key === x.key ? { ...y, title } : y)))}
+          onCloseKey={() => void close(x.key)}
         />
       ))}
     </div>
   );
 });
 
-type PaneHandle = { clear: () => void };
+type PaneHandle = {
+  clear: () => void;
+  /** The running shell's id (null while starting or after it ended) */
+  id: () => number | null;
+};
 
 /** Read a theme variable */
 const cssVar = (name: string) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -155,7 +180,7 @@ function theme(): ITheme {
   };
 }
 
-const Pane = forwardRef<PaneHandle, { shown: boolean; onTitle: (title: string | null) => void }>(function Pane({ shown, onTitle }, ref) {
+const Pane = forwardRef<PaneHandle, { shown: boolean; onTitle: (title: string | null) => void; onCloseKey: () => void }>(function Pane({ shown, onTitle, onCloseKey }, ref) {
   const box = useRef<HTMLDivElement>(null);
   const term = useRef<Terminal | null>(null);
   const fit = useRef<FitAddon | null>(null);
@@ -164,8 +189,10 @@ const Pane = forwardRef<PaneHandle, { shown: boolean; onTitle: (title: string | 
   const ended = useRef(false);
   const onTitleRef = useRef(onTitle);
   onTitleRef.current = onTitle;
+  const onCloseKeyRef = useRef(onCloseKey);
+  onCloseKeyRef.current = onCloseKey;
 
-  useImperativeHandle(ref, () => ({ clear: () => term.current?.clear() }));
+  useImperativeHandle(ref, () => ({ clear: () => term.current?.clear(), id: () => id.current }));
 
   useEffect(() => {
     const el = box.current!;
@@ -242,6 +269,12 @@ const Pane = forwardRef<PaneHandle, { shown: boolean; onTitle: (title: string | 
       if (e.type !== "keydown") return true;
       if (!isMac && e.ctrlKey && !e.altKey && !e.metaKey) {
         const k = e.key.toLowerCase();
+        // Ctrl+W is the shell's (delete a word): Ctrl+Shift+W closes the terminal, as in Windows Terminal
+        if (k === "w" && e.shiftKey) {
+          e.preventDefault();
+          onCloseKeyRef.current();
+          return false;
+        }
         if (k === "c" && (e.shiftKey || x.hasSelection())) {
           if (x.hasSelection()) void navigator.clipboard.writeText(x.getSelection()).catch(() => {});
           x.clearSelection();

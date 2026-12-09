@@ -359,6 +359,29 @@ export default function App() {
       }),
     [ask],
   );
+  /** Ask before ending programs running in terminals (names shown); resolves true when the user agrees */
+  const confirmEnd = useCallback(
+    (names: string[], one = false) =>
+      new Promise<boolean>((resolve) => {
+        if (!names.length) return resolve(true);
+        ask({
+          title: t("结束正在运行的程序？"),
+          message: one ? t("这个终端里还有程序在运行，关闭的话它会被结束。") : t("终端里还有程序在运行，继续的话它们会被结束。"),
+          items: names,
+          confirm: one ? t("结束并关闭") : t("结束程序"),
+          danger: true,
+          onSubmit: () => resolve(true),
+          onCancel: () => resolve(false),
+        });
+      }),
+    [ask],
+  );
+  /** Before closing the window, quitting or switching repositories: unsaved edits, then running terminal programs */
+  const confirmLeave = useCallback(async () => {
+    if (!(await confirmDiscard(dirtyPaths()))) return false;
+    const busy = await api.termBusy().catch(() => []);
+    return confirmEnd(busy.map((b) => b.name));
+  }, [confirmDiscard, confirmEnd]);
   /** Close file tabs, asking first when one has unsaved edits */
   const closeFilesSafe = useCallback(
     (paths: string[]) => void confirmDiscard(paths.filter(isDirty)).then((ok) => ok && closeFiles(paths)),
@@ -371,15 +394,16 @@ export default function App() {
     let live = true;
     import("@tauri-apps/api/event").then(({ listen }) =>
       listen("quit_requested", async () => {
-        if (await confirmDiscard(dirtyPaths())) void api.appQuit();
+        if (await confirmLeave()) void api.appQuit();
       }).then((f) => (live ? (off = f) : f())),
     );
     return () => {
       live = false;
       off?.();
     };
-  }, [confirmDiscard]);
-  // Closing the window with unsaved edits asks first
+  }, [confirmLeave]);
+  // Closing the window with unsaved edits or running terminal programs asks first
+  const leaveOk = useRef(false);
   useEffect(() => {
     if (!inTauri) return;
     let off: (() => void) | undefined;
@@ -387,10 +411,16 @@ export default function App() {
     import("@tauri-apps/api/window").then(({ getCurrentWindow }) =>
       getCurrentWindow()
         .onCloseRequested(async (e) => {
+          // Tauri waits for this handler and closes unless it prevented it; closing again after agreeing comes back here, so remember the answer
+          if (leaveOk.current) return;
           const d = dirtyPaths();
-          if (!d.length) return;
+          const busy = await api.termBusy().catch(() => []);
+          if (!d.length && !busy.length) return;
           e.preventDefault();
-          if (await confirmDiscard(d)) void api.windowClose();
+          if ((await confirmDiscard(d)) && (await confirmEnd(busy.map((b) => b.name)))) {
+            leaveOk.current = true;
+            void api.windowClose();
+          }
         })
         .then((f) => (live ? (off = f) : f())),
     );
@@ -398,7 +428,7 @@ export default function App() {
       live = false;
       off?.();
     };
-  }, [confirmDiscard]);
+  }, [confirmDiscard, confirmEnd]);
   // Conflict session: read while the repository is mid merge, rebase, etc.; hidden first on "continue later"
   const [session, setSession] = useState<MergeSession | null>(null);
   const [conflictHidden, setConflictHidden] = useState(false);
@@ -606,8 +636,8 @@ export default function App() {
       : null;
 
   const open = useCallback(async (path: string) => {
-    // Switching repositories closes the file tabs: unsaved edits would be lost
-    if (!(await confirmDiscard(dirtyPaths()))) return;
+    // Switching repositories closes the file tabs and the terminals: unsaved edits and running programs would be lost
+    if (!(await confirmLeave())) return;
     const gen = ++repoGen.current;
     setBusy(true);
     setError(null);
@@ -670,7 +700,7 @@ export default function App() {
     } finally {
       if (gen === repoGen.current) setBusy(false);
     }
-  }, [confirmDiscard, cancelDialog]);
+  }, [confirmLeave, cancelDialog]);
 
   useEffect(() => {
     const startup = settings().startup;
@@ -2321,7 +2351,7 @@ export default function App() {
             </div>
           </div>
           {tab === "console" && <ConsoleView onToast={say} />}
-          {termUsed && repo && <TerminalView key={repo.path} ref={termRef} visible={tab === "terminal"} onExternal={openTerminal} />}
+          {termUsed && repo && <TerminalView key={repo.path} ref={termRef} visible={tab === "terminal"} onExternal={openTerminal} confirmEnd={(names) => confirmEnd(names, true)} />}
           {tab === "prs" && hosting && (
             <PullRequestsView hosting={hosting} refs={refs} ask={ask} reloadKey={prKey} onCreate={openNewPr} onCheckout={(b) => (b.includes("/") && refs?.remotes.some((r) => r.name === b) ? ops.checkoutRemote(b) : ops.switchTo(b))} />
           )}

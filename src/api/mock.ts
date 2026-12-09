@@ -1456,19 +1456,28 @@ export function previewPluginSample() {
 export const previewPluginsOpen = () => (console.info("[mock] 打开插件文件夹"), delay<void>(undefined));
 
 // Built-in terminal: a tiny pretend shell for the browser preview (echoes typing, knows pwd, ls, echo, clear, exit)
-const mockTerms = new Map<number, { line: string; emit: (e: import("./types").TermEvent) => void }>();
+const mockTerms = new Map<number, { line: string; emit: (e: import("./types").TermEvent) => void; sleeping?: ReturnType<typeof setTimeout> }>();
 let mockTermNext = 0;
 const mockPrompt = "\x1b[32mstrand-app\x1b[0m \x1b[34mfeature/commit-graph\x1b[0m $ ";
 export function termOpen(_cols: number, _rows: number, emit: (e: import("./types").TermEvent) => void): Promise<number> {
   const id = ++mockTermNext;
   mockTerms.set(id, { line: "", emit });
-  setTimeout(() => emit({ kind: "data", data: "示例终端（浏览器预览里只能用 pwd、ls、echo、clear、exit）\r\n" + mockPrompt }), 30);
+  setTimeout(() => emit({ kind: "data", data: "示例终端（浏览器预览里只能用 pwd、ls、echo、sleep、clear、exit）\r\n" + mockPrompt }), 30);
   return delay(id);
 }
 export function termWrite(id: number, data: string): Promise<void> {
   const t = mockTerms.get(id);
   if (!t) return Promise.reject({ code: "not_found", message: "终端已经结束" });
   for (const ch of data) {
+    if (t.sleeping) {
+      // While `sleep` runs only Ctrl+C does anything
+      if (ch === "\x03") {
+        clearTimeout(t.sleeping);
+        t.sleeping = undefined;
+        t.emit({ kind: "data", data: "^C\r\n" + mockPrompt });
+      }
+      continue;
+    }
     if (ch === "\r") {
       const [cmd, ...args] = t.line.trim().split(/\s+/);
       t.line = "";
@@ -1478,6 +1487,14 @@ export function termWrite(id: number, data: string): Promise<void> {
         mockTerms.delete(id);
         setTimeout(() => t.emit({ kind: "exit", code: 0 }), 10);
         return Promise.resolve();
+      }
+      if (cmd === "sleep") {
+        t.emit({ kind: "data", data: "\r\n" });
+        t.sleeping = setTimeout(() => {
+          t.sleeping = undefined;
+          t.emit({ kind: "data", data: mockPrompt });
+        }, (Number(args[0]) || 30) * 1000);
+        continue;
       }
       if (cmd === "clear") out = "\x1b[2J\x1b[H";
       else if (cmd === "pwd") out = "\r\n/示例/strand-app";
@@ -1500,7 +1517,12 @@ export function termWrite(id: number, data: string): Promise<void> {
   }
   return Promise.resolve();
 }
+export function termBusy(): Promise<{ id: number; name: string }[]> {
+  return delay([...mockTerms].filter(([, t]) => t.sleeping).map(([id]) => ({ id, name: "sleep" })));
+}
 export function termClose(id: number): Promise<void> {
+  const t = mockTerms.get(id);
+  if (t?.sleeping) clearTimeout(t.sleeping);
   mockTerms.delete(id);
   return Promise.resolve();
 }

@@ -829,6 +829,13 @@ fn term_resize(terms: State<'_, Arc<terminal::Terminals>>, id: u32, cols: u16, r
     terms.resize(id, cols, rows)
 }
 
+/// Terminals running a program, to ask before closing them (runs a process query, so off the UI thread)
+#[tauri::command]
+async fn term_busy(terms: State<'_, Arc<terminal::Terminals>>) -> CmdResult<Vec<terminal::Busy>> {
+    let terms = Arc::clone(&terms);
+    blocking(move || Ok(terms.busy())).await
+}
+
 #[tauri::command]
 fn term_close(terms: State<'_, Arc<terminal::Terminals>>, id: u32) {
     terms.close(id)
@@ -2349,6 +2356,7 @@ pub fn run(adopted: Option<u128>) {
             term_write,
             term_resize,
             term_close,
+            term_busy,
             git_check,
             launch_path,
             console_tail,

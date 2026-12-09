@@ -555,7 +555,8 @@ Strand 是按文字搜索加 import 来找定义的，不需要装语言工具�
 - **圈复杂度**从 1 开始，每个 `if`、循环、`case`、`catch`、`&&`、`||`、三元运算 `? :` 各加 1；Rust 的 `match` 和 Kotlin 的 `when` 每个分支加 1（兜底的 `_`、`else` 不算）。`else`、`default` 不加。
 - **行数**只算函数范围内有代码的行，空行和注释不算。
 - **参数**数参数表里的项，方法的 `self`、`this` 不算。
-- 支持 C、C++、C#、Java、JavaScript、TypeScript、Go、Rust、Kotlin、Swift、PHP、Dart 和 Python。函数是按语法规则找出来的，不是完整的编译器解析，极少数写法可能认错。匿名的回调函数（比如 `list.forEach(x => { … })` 里的）算在外层函数里，有名字的箭头函数（`const f = () => { … }`）单独算。
+- 支持 C、C++、C#、Java、JavaScript、TypeScript、Go、Rust、Kotlin、Swift、PHP、Dart 和 Python。函数是按语法规则找出来的，不是完整的编译器解析，极少数写法可能认错。匿名的回调函数（比如 `list.forEach(x => { … })`、`useEffect(() => { … })` 里的）算在外层函数里；有名字的单独算，包括箭头函数（`const f = () => …`）和直接交给一个调用、结果有名字的回调（`const onSave = useCallback(() => { … })`、`const total = useMemo(() => …)`），所以 React 组件里这些回调不会都堆在组件身上。
+- 只有一个表达式的函数也认：Kotlin 的 `fun twice(x: Int) = x * 2`，C# 和 Dart 的 `int Twice(int x) => x * 2;`，JavaScript 的 `const twice = x => x * 2`。
 - 文件范围和代码行数一样：受 Git 管理的文件，自动生成的文件默认不算，右上角可以只看一个目录或文件。
 
 ### 仓库维护
@@ -612,7 +613,8 @@ Git 钩子是 Git 在提交、合并、推送等时候自动运行的脚本，�
 
 中间的“终端”标签是内置的终端，在仓库文件夹里打开你平时用的 shell：macOS 上是登录 shell（一般是 zsh），Windows 上优先用 PowerShell 7，没有时用 Windows PowerShell，再没有用命令提示符。npm、vim、`git rebase -i` 这些需要交互的命令都能跑。按 ⌥F12 打开或收起终端，再按一次回到之前的标签。
 
-- 点标签栏里的 + 新建终端，点终端名旁边的 × 或按 ⌘W 关掉当前终端。切到别的标签时终端照常运行，回来时内容还在；换仓库会关掉所有终端。
+- 点标签栏里的 + 新建终端，点终端名旁边的 × 或按 ⌘W 关掉当前终端（Windows 上是 Ctrl+Shift+W，Ctrl+W 留给 shell 删除前一个单词）。切到别的标签时终端照常运行，回来时内容还在；换仓库会关掉所有终端。
+- 终端里还有程序在运行（比如 `npm run dev`，不只是停在提示符）时，关掉这个终端、关窗口、退出或换仓库前会先问一句，列出正在运行的程序。
 - shell 结束后（比如输入了 `exit`），按回车会在原处重新开一个。
 - 右上角可以清屏，或者改用系统的终端打开（和“在终端中打开”一样）。
 - 在终端里输入时，按键都交给 shell：Windows 上 Ctrl+C 有选中文字时是复制、没有时是中断，Ctrl+V 粘贴；macOS 上 ⌘C、⌘V 复制粘贴，⌘K 等 ⌘ 开头的快捷键还归 Strand。
@@ -695,6 +697,7 @@ Windows 上 ⌘ 换成 Ctrl，⌥ 换成 Alt。命令面板里的“查看快捷
 | ⌘[ / ⌘] | 后退 / 前进到跳转过的位置 |
 | ⇧⌘O | 按名字打开文件 |
 | ⌥F12 | 打开或收起终端 |
+| ⌘W（Windows 上 Ctrl+Shift+W） | 在终端里：关掉当前终端 |
 | Shift+F10 | 在分支、提交或文件上打开右键菜单 |
 | Esc | 关闭对话框、菜单或面板 |
 

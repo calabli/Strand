@@ -258,6 +258,8 @@ export const api = {
   /** Send typed text to a terminal */
   termWrite: (id: number, data: string): Promise<void> => (inTauri ? call("term_write", { id, data }) : mock.termWrite(id, data)),
   termResize: (id: number, cols: number, rows: number): Promise<void> => (inTauri ? call("term_resize", { id, cols, rows }) : Promise.resolve()),
+  /** Terminals whose shell is running a program (closing them would end it) */
+  termBusy: (): Promise<{ id: number; name: string }[]> => (inTauri ? call("term_busy") : mock.termBusy()),
   /** End a terminal's shell */
   termClose: (id: number): Promise<void> => (inTauri ? call("term_close", { id }) : mock.termClose(id)),
   mergedBranches: (into: string): Promise<MergedBranch[]> => (inTauri ? call("merged_branches", { into }) : mock.mergedBranches(into)),
