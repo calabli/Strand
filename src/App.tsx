@@ -41,6 +41,7 @@ import { ACTIONS, matches, hintOf, useKeymap } from "./keymap";
 import { CleanBranches, defaultCleanTarget } from "./components/CleanBranches";
 import { LogView } from "./components/LogView";
 import { ConsoleView } from "./components/ConsoleView";
+import { TerminalView, type TerminalHandle } from "./components/TerminalView";
 import { dirtyPaths, isDirty, setDirty, useDirty } from "./editState";
 import { clearNav, goBack, goForward, jump as navJump, setNavHost, type Place } from "./nav";
 import { clearSymbolCache, fuzzy, projectList, type Loc } from "./symbols";
@@ -175,7 +176,16 @@ export default function App() {
     return dirs;
   }, [worktreePaths]);
   const commitPanel = useRef<CommitPanelActions>(null);
-  const [tab, setTab] = useState<"log" | "console" | "diff" | "file" | "prs">("log");
+  const [tab, setTab] = useState<"log" | "console" | "terminal" | "diff" | "file" | "prs">("log");
+  /** The terminal panel stays mounted (shells keep running) once it has been shown */
+  const [termUsed, setTermUsed] = useState(false);
+  useEffect(() => {
+    if (tab === "terminal") setTermUsed(true);
+  }, [tab]);
+  const termRef = useRef<TerminalHandle>(null);
+  /** The tab to go back to when the terminal shortcut closes the terminal */
+  const lastTabRef = useRef<"log" | "console" | "diff" | "file" | "prs">("log");
+  if (tab !== "terminal") lastTabRef.current = tab;
   /** Files open in the middle, one tab each (like an IDE's editor tabs); each keeps its own state while another is shown */
   const [files, setFiles] = useState<FileTab[]>([]);
   const filesRef = useRef(files);
@@ -255,7 +265,7 @@ export default function App() {
     [],
   );
   /** Console, file view and diff tab use the middle plus right width without commit details (diffs compare side by side and would wrap if narrow) */
-  const wide = tab === "console" || tab === "file" || tab === "diff" || tab === "prs";
+  const wide = tab === "console" || tab === "terminal" || tab === "file" || tab === "diff" || tab === "prs";
   const [target, setTarget] = useState<DiffTarget | null>(null);
   const targetRef = useRef(target);
   targetRef.current = target;
@@ -1328,6 +1338,10 @@ export default function App() {
         e.preventDefault();
         setPalette((p) => !p);
       }
+      if (matches(e, "terminal") && !document.querySelector(".modal-back, .palette, .menu")) {
+        e.preventDefault();
+        setTab((v) => (v === "terminal" ? lastTabRef.current : "terminal"));
+      }
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
@@ -1402,6 +1416,7 @@ export default function App() {
       if (close) {
         e.preventDefault();
         if (tabRef.current === "file" && fileOpenRef.current) closeFilesSafe([fileOpenRef.current]);
+        else if (tabRef.current === "terminal") termRef.current?.closeActive();
         else if (tabRef.current === "diff") closeDiffRef.current();
         // Closing the window with ⌘W is a macOS habit; on Windows and Linux Ctrl+W only closes tabs, so a stray press can't close the app
         else if (isMac) void api.windowClose();
@@ -1530,6 +1545,7 @@ export default function App() {
     const list: PaletteCommand[] = [
       { id: "go-log", section: v, icon: COMMIT_ICONS.history, label: t("转到历史"), run: () => setTab("log") },
       { id: "go-console", section: v, icon: COMMIT_ICONS.console, label: t("转到控制台"), run: () => setTab("console") },
+      { id: "go-terminal", section: v, icon: COMMIT_ICONS.console, label: t("转到终端"), hint: hintOf("terminal"), run: () => setTab("terminal") },
       ...(hosting
         ? [
             { id: "go-prs", section: v, icon: COMMIT_ICONS.merge, label: prGoLabel(hosting), run: () => setTab("prs") },
@@ -2009,6 +2025,9 @@ export default function App() {
             <button type="button" role="tab" aria-selected={tab === "console"} onClick={() => setTab("console")}>
               {t("控制台")}
             </button>
+            <button type="button" role="tab" aria-selected={tab === "terminal"} onClick={() => setTab("terminal")}>
+              {t("终端")}
+            </button>
             {hosting && (
               <button type="button" role="tab" aria-selected={tab === "prs"} onClick={() => setTab("prs")}>
                 {prWord(hosting)}
@@ -2302,6 +2321,7 @@ export default function App() {
             </div>
           </div>
           {tab === "console" && <ConsoleView onToast={say} />}
+          {termUsed && repo && <TerminalView key={repo.path} ref={termRef} visible={tab === "terminal"} onExternal={openTerminal} />}
           {tab === "prs" && hosting && (
             <PullRequestsView hosting={hosting} refs={refs} ask={ask} reloadKey={prKey} onCreate={openNewPr} onCheckout={(b) => (b.includes("/") && refs?.remotes.some((r) => r.name === b) ? ops.checkoutRemote(b) : ops.switchTo(b))} />
           )}

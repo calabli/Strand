@@ -1610,3 +1610,18 @@ mark.find.find-cur { outline: 2px solid var(--accent); outline-offset: 0; }
 .pl-head { display: flex; align-items: baseline; gap: 8px; }
 .pl-exts { display: flex; flex-wrap: wrap; gap: 4px; }
 .pl-exts .chip { padding: 0 6px; border-radius: 4px; background: var(--chip); }
+
+/* Built-in terminal (TerminalView.tsx): tabs in the bar, the shell filling the rest */
+.term-bar { padding-left: 6px; }
+.term-tabs { display: flex; align-items: center; gap: 2px; min-width: 0; overflow-x: auto; }
+.term-tab { display: flex; align-items: center; height: 26px; border-radius: var(--r-md); flex-shrink: 0; }
+.term-tab:hover { background: var(--hover); }
+.term-tab.on { background: var(--sel-soft); }
+.term-tab-name { border: 0; background: none; color: inherit; font: inherit; padding: 0 2px 0 8px; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.term-tab-x { width: 20px; height: 20px; opacity: 0.6; }
+.term-tab-x:hover { opacity: 1; }
+.term-pane { flex: 1; min-height: 0; padding: 4px 0 0 8px; background: var(--win); }
+.term-pane[hidden] { display: none; }
+.term-pane .xterm { height: 100%; }
+.term-pane .xterm-viewport { background: var(--win) !important; }
+.term-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; }

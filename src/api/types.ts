@@ -1082,3 +1082,6 @@ export interface DirEntry {
   path: string;
   files: number;
 }
+
+/** Built-in terminal: shell output, or the shell ended (exit code when known) */
+export type TermEvent = { kind: "data"; data: string } | { kind: "exit"; code: number | null };

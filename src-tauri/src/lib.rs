@@ -23,6 +23,7 @@ use strand_core::remote::{self, Cancel, FetchResult, PullMode, PullResult, PushO
 use strand_core::{CoreError, ErrorCode, Session};
 use tauri::{AppHandle, Emitter, Manager, State};
 
+mod terminal;
 mod windows;
 use windows::WindowSession;
 
@@ -802,6 +803,35 @@ async fn repo_terminal(state: State<'_, AppState>) -> CmdResult<()> {
         Ok(())
     })
     .await
+}
+
+/// Built-in terminal: start the user's shell in the repository folder; output streams through `on_event`
+#[tauri::command]
+async fn term_open(
+    state: State<'_, AppState>,
+    terms: State<'_, Arc<terminal::Terminals>>,
+    cols: u16,
+    rows: u16,
+    on_event: tauri::ipc::Channel<terminal::TermEvent>,
+) -> CmdResult<u32> {
+    let dir = repo_path(&state)?;
+    let terms = Arc::clone(&terms);
+    blocking(move || terms.open(&dir, cols, rows, on_event)).await
+}
+
+#[tauri::command]
+fn term_write(terms: State<'_, Arc<terminal::Terminals>>, id: u32, data: String) -> CmdResult<()> {
+    terms.write(id, &data)
+}
+
+#[tauri::command]
+fn term_resize(terms: State<'_, Arc<terminal::Terminals>>, id: u32, cols: u16, rows: u16) -> CmdResult<()> {
+    terms.resize(id, cols, rows)
+}
+
+#[tauri::command]
+fn term_close(terms: State<'_, Arc<terminal::Terminals>>, id: u32) {
+    terms.close(id)
 }
 
 /// Local branches whose commits are all in `into` (clean up merged branches)
@@ -2281,6 +2311,7 @@ pub fn run(adopted: Option<u128>) {
         .register_uri_scheme_protocol("strand-plugin", |ctx, req| plugin_protocol(ctx.app_handle(), &req))
         .manage(AppState::default())
         .manage(WindowSession::default())
+        .manage(Arc::new(terminal::Terminals::default()))
         .on_window_event(|w, e| match e {
             tauri::WindowEvent::Focused(true) => w.app_handle().state::<WindowSession>().focused(w.app_handle()),
             tauri::WindowEvent::Destroyed => w.app_handle().state::<WindowSession>().leave(w.app_handle()),
@@ -2314,6 +2345,10 @@ pub fn run(adopted: Option<u128>) {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            term_open,
+            term_write,
+            term_resize,
+            term_close,
             git_check,
             launch_path,
             console_tail,

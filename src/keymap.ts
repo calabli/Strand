@@ -27,6 +27,7 @@ export type ActionId =
   | "navBack"
   | "navForward"
   | "goFile"
+  | "terminal"
   | "zoomIn"
   | "zoomOut"
   | "zoomReset";
@@ -53,6 +54,7 @@ export const ACTIONS: { id: ActionId; label: string; def: string }[] = [
   { id: "navBack", label: "后退到跳转之前的位置", def: "Mod+[" },
   { id: "navForward", label: "前进", def: "Mod+]" },
   { id: "goFile", label: "按名字打开文件", def: "Mod+Shift+O" },
+  { id: "terminal", label: "打开或关闭终端", def: "Alt+F12" },
   { id: "zoomIn", label: "放大", def: "Mod+=" },
   { id: "zoomOut", label: "缩小", def: "Mod+-" },
   { id: "zoomReset", label: "实际大小（100%）", def: "Mod+0" },

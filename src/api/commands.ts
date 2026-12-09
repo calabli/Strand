@@ -3,9 +3,10 @@
 // When the frontend runs alone in a browser (pnpm dev, without Tauri), the sample data in mock.ts is used automatically,
 // so UI-only changes don't need a Rust build.
 
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
   Contributions, CodeLines, Complexity, ComplexityLimits,
+  TermEvent,
   StatsOptions,
   DirEntry,
   SparseState,
@@ -246,6 +247,19 @@ export const api = {
   fileOpen: (path: string): Promise<boolean> => (inTauri ? call("file_open", { path }) : Promise.resolve(!/\.(sh|exe|bat|command|app)$/i.test(path))),
   /** Open a terminal in the repository folder */
   repoTerminal: (): Promise<void> => (inTauri ? call("repo_terminal") : Promise.resolve()),
+  // Built-in terminal (shells in pseudo terminals, started in the repository folder)
+  /** Start a shell sized cols × rows; its output and end arrive through onEvent. Returns the terminal's id */
+  termOpen: (cols: number, rows: number, onEvent: (e: TermEvent) => void): Promise<number> => {
+    if (!inTauri) return mock.termOpen(cols, rows, onEvent);
+    const ch = new Channel<TermEvent>();
+    ch.onmessage = onEvent;
+    return call("term_open", { cols, rows, onEvent: ch });
+  },
+  /** Send typed text to a terminal */
+  termWrite: (id: number, data: string): Promise<void> => (inTauri ? call("term_write", { id, data }) : mock.termWrite(id, data)),
+  termResize: (id: number, cols: number, rows: number): Promise<void> => (inTauri ? call("term_resize", { id, cols, rows }) : Promise.resolve()),
+  /** End a terminal's shell */
+  termClose: (id: number): Promise<void> => (inTauri ? call("term_close", { id }) : mock.termClose(id)),
   mergedBranches: (into: string): Promise<MergedBranch[]> => (inTauri ? call("merged_branches", { into }) : mock.mergedBranches(into)),
   /** Record the repository open in this window, for restoring windows on the next launch */
   sessionRegister: (path: string): Promise<void> => (inTauri ? call("session_register", { path }) : Promise.resolve()),

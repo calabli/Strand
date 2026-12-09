@@ -1454,3 +1454,53 @@ export function previewPluginSample() {
   return delay(p);
 }
 export const previewPluginsOpen = () => (console.info("[mock] 打开插件文件夹"), delay<void>(undefined));
+
+// Built-in terminal: a tiny pretend shell for the browser preview (echoes typing, knows pwd, ls, echo, clear, exit)
+const mockTerms = new Map<number, { line: string; emit: (e: import("./types").TermEvent) => void }>();
+let mockTermNext = 0;
+const mockPrompt = "\x1b[32mstrand-app\x1b[0m \x1b[34mfeature/commit-graph\x1b[0m $ ";
+export function termOpen(_cols: number, _rows: number, emit: (e: import("./types").TermEvent) => void): Promise<number> {
+  const id = ++mockTermNext;
+  mockTerms.set(id, { line: "", emit });
+  setTimeout(() => emit({ kind: "data", data: "示例终端（浏览器预览里只能用 pwd、ls、echo、clear、exit）\r\n" + mockPrompt }), 30);
+  return delay(id);
+}
+export function termWrite(id: number, data: string): Promise<void> {
+  const t = mockTerms.get(id);
+  if (!t) return Promise.reject({ code: "not_found", message: "终端已经结束" });
+  for (const ch of data) {
+    if (ch === "\r") {
+      const [cmd, ...args] = t.line.trim().split(/\s+/);
+      t.line = "";
+      let out = "";
+      if (cmd === "exit") {
+        t.emit({ kind: "data", data: "\r\n" });
+        mockTerms.delete(id);
+        setTimeout(() => t.emit({ kind: "exit", code: 0 }), 10);
+        return Promise.resolve();
+      }
+      if (cmd === "clear") out = "\x1b[2J\x1b[H";
+      else if (cmd === "pwd") out = "\r\n/示例/strand-app";
+      else if (cmd === "ls") out = "\r\n\x1b[34msrc\x1b[0m  \x1b[34mdocs\x1b[0m  README.md  package.json";
+      else if (cmd === "echo") out = "\r\n" + args.join(" ");
+      else if (cmd) out = `\r\n${cmd}: command not found`;
+      t.emit({ kind: "data", data: (cmd === "clear" ? out : out + "\r\n") + mockPrompt });
+    } else if (ch === "\x7f") {
+      if (t.line) {
+        t.line = t.line.slice(0, -1);
+        t.emit({ kind: "data", data: "\b \b" });
+      }
+    } else if (ch === "\x03") {
+      t.line = "";
+      t.emit({ kind: "data", data: "^C\r\n" + mockPrompt });
+    } else if (ch >= " ") {
+      t.line += ch;
+      t.emit({ kind: "data", data: ch });
+    }
+  }
+  return Promise.resolve();
+}
+export function termClose(id: number): Promise<void> {
+  mockTerms.delete(id);
+  return Promise.resolve();
+}
