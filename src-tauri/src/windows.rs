@@ -11,7 +11,8 @@
 //! A plain launch (no folder in the arguments) takes the files left behind: the most recently focused repository
 //! opens in this window, every other one in a new window.
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -43,6 +44,94 @@ pub struct WindowSession {
     /// This window is gone (or put away): stop the heartbeat
     stopped: AtomicBool,
     restored: AtomicBool,
+    /// This window won the cross-process lease to run automatic update checks / show the startup update prompt
+    owns_update: AtomicBool,
+    /// This window holds the cross-process lock to download and install an update
+    installing_update: AtomicBool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Lease {
+    owner: String,
+    seen: u64,
+}
+
+fn lease_live(l: &Lease, t: u64) -> bool {
+    l.seen <= t.saturating_add(5) && t.saturating_sub(l.seen) < STALE_SECS
+}
+
+fn read_lease(path: &Path) -> Option<Lease> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+fn write_lease_atomic(path: &Path, owner: &str, t: u64) {
+    let tmp = path.with_extension(format!("lock.{}.tmp", std::process::id()));
+    let body = serde_json::to_vec(&Lease { owner: owner.to_string(), seen: t }).unwrap_or_default();
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+/// Atomically claim a cross-process lease file. Returns true if `owner` now holds it.
+fn claim_lease(path: &Path, owner: &str, t: u64) -> bool {
+    for _ in 0..2 {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+            Ok(mut f) => {
+                let body = serde_json::to_vec(&Lease { owner: owner.to_string(), seen: t }).unwrap_or_default();
+                let _ = f.write_all(&body);
+                return true;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Some(existing) = read_lease(path) {
+                    if existing.owner == owner {
+                        write_lease_atomic(path, owner, t);
+                        return true;
+                    }
+                    if lease_live(&existing, t) {
+                        return false;
+                    }
+                }
+                // Stale or corrupt lease left by a crashed process: remove and race to claim
+                let _ = std::fs::remove_file(path);
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn release_lease(path: &Path, owner: &str) {
+    if read_lease(path).is_some_and(|l| l.owner == owner) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn is_lease_held_by_other(path: &Path, owner: &str, t: u64) -> bool {
+    read_lease(path).is_some_and(|l| l.owner != owner && lease_live(&l, t))
+}
+
+fn update_owner_file(app: &AppHandle) -> Option<PathBuf> {
+    Some(dir(app)?.join("update-owner.lock"))
+}
+
+fn update_install_file(app: &AppHandle) -> Option<PathBuf> {
+    Some(dir(app)?.join("update-install.lock"))
+}
+
+/// Releases the cross-process update-install lock when dropped (on completion, error, or cancel)
+pub struct UpdateInstallGuard {
+    app: AppHandle,
+}
+
+impl Drop for UpdateInstallGuard {
+    fn drop(&mut self) {
+        let s = self.app.state::<WindowSession>();
+        if s.installing_update.swap(false, Ordering::SeqCst)
+            && let Some(f) = update_install_file(&self.app)
+        {
+            release_lease(&f, own_name());
+        }
+    }
 }
 
 fn now() -> u64 {
@@ -125,7 +214,47 @@ impl WindowSession {
                 e.seen = now();
                 write(&app, e);
             }
+            drop(g);
+            let t = now();
+            if s.owns_update.load(Ordering::SeqCst)
+                && let Some(f) = update_owner_file(&app)
+            {
+                write_lease_atomic(&f, own_name(), t);
+            }
+            if s.installing_update.load(Ordering::SeqCst)
+                && let Some(f) = update_install_file(&app)
+            {
+                write_lease_atomic(&f, own_name(), t);
+            }
         });
+    }
+
+    /// Elect a single window across all running Strand processes to run automatic startup update checks and show the prompt.
+    pub fn claim_auto_update(&self, app: &AppHandle) -> bool {
+        if self.owns_update.load(Ordering::SeqCst) {
+            return true;
+        }
+        let Some(f) = update_owner_file(app) else { return true };
+        let won = claim_lease(&f, own_name(), now());
+        if won {
+            self.owns_update.store(true, Ordering::SeqCst);
+        }
+        won
+    }
+
+    /// Whether another live Strand window is currently downloading or installing an update.
+    pub fn is_update_installing_elsewhere(&self, app: &AppHandle) -> bool {
+        update_install_file(app).is_some_and(|f| is_lease_held_by_other(&f, own_name(), now()))
+    }
+
+    /// Acquire the cross-process lock to download and install an update. Returns `None` if another window is already installing.
+    pub fn try_lock_update_install(&self, app: &AppHandle) -> Option<UpdateInstallGuard> {
+        let f = update_install_file(app)?;
+        if !claim_lease(&f, own_name(), now()) {
+            return None;
+        }
+        self.installing_update.store(true, Ordering::SeqCst);
+        Some(UpdateInstallGuard { app: app.clone() })
     }
 
     /// The window opened a repository (or switched to another one)
@@ -159,6 +288,16 @@ impl WindowSession {
             e.closed = true;
             write(app, e);
         }
+        if self.owns_update.swap(false, Ordering::SeqCst)
+            && let Some(f) = update_owner_file(app)
+        {
+            release_lease(&f, own_name());
+        }
+        if self.installing_update.swap(false, Ordering::SeqCst)
+            && let Some(f) = update_install_file(app)
+        {
+            release_lease(&f, own_name());
+        }
     }
 
     /// The window is going away. Kept for the next launch when quitting or when it's the last Strand window.
@@ -173,6 +312,16 @@ impl WindowSession {
             }
         } else if let Some(f) = own_file(app) {
             let _ = std::fs::remove_file(f);
+        }
+        if self.owns_update.swap(false, Ordering::SeqCst)
+            && let Some(f) = update_owner_file(app)
+        {
+            release_lease(&f, own_name());
+        }
+        if self.installing_update.swap(false, Ordering::SeqCst)
+            && let Some(f) = update_install_file(app)
+        {
+            release_lease(&f, own_name());
         }
     }
 
@@ -216,4 +365,38 @@ impl WindowSession {
 /// Ask the window to quit: it checks for unsaved edits first, then calls `app_quit`
 pub fn request_quit(app: &AppHandle) {
     let _ = app.emit("quit_requested", ());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_lease_allows_only_one_live_owner_and_recovers_stale() {
+        let dir = std::env::temp_dir().join(format!("strand-lease-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("update-owner.lock");
+
+        // First window claims the lease
+        assert!(claim_lease(&file, "win-1", 100));
+        // Second window is rejected while first is live
+        assert!(!claim_lease(&file, "win-2", 105));
+        assert!(is_lease_held_by_other(&file, "win-2", 105));
+        assert!(!is_lease_held_by_other(&file, "win-1", 105));
+        // Same owner can re-claim / refresh
+        assert!(claim_lease(&file, "win-1", 108));
+        // Non-owner cannot release another window's lease
+        release_lease(&file, "win-2");
+        assert!(!claim_lease(&file, "win-2", 112));
+        // Once stale (>= STALE_SECS without heartbeat), another window can take over
+        assert!(claim_lease(&file, "win-2", 108 + STALE_SECS));
+        assert!(!claim_lease(&file, "win-1", 108 + STALE_SECS + 1));
+        // Owner releasing frees it immediately
+        release_lease(&file, "win-2");
+        assert!(!file.exists());
+        assert!(claim_lease(&file, "win-1", 108 + STALE_SECS + 2));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -1660,6 +1660,7 @@ export const en: Record<string, string> = {
   "检查更新失败，可能是网络不通": "Couldn't check for updates; the network may be unavailable",
   "下载或安装更新失败": "Couldn't download or install the update",
   "更新状态不可用": "Update state is unavailable",
+  "另一个窗口正在下载或安装更新": "Another window is already downloading or installing the update",
   "没有可以安装的更新，先检查更新": "There's no update to install; check for updates first",
   "已安装更新，重新启动": "Update installed, restarting",
   "更新包的签名对不上，没有安装（可能被替换过）": "The update package's signature doesn't match, so it wasn't installed (it may have been tampered with)",

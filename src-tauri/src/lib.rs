@@ -2248,9 +2248,23 @@ fn updater(app: &AppHandle) -> CmdResult<tauri_plugin_updater::Updater> {
     b.build().map_err(err)
 }
 
-/// Check for a newer version; None when up to date
+/// Check for a newer version; None when up to date.
+/// When `manual` is false (startup auto-check), only one running Strand window claims the update check & prompt so
+/// opening multiple repositories doesn't pop up an update card in every window.
 #[tauri::command]
-async fn update_check(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Option<UpdateInfo>> {
+async fn update_check(app: AppHandle, state: State<'_, AppState>, manual: Option<bool>) -> CmdResult<Option<UpdateInfo>> {
+    let manual = manual.unwrap_or(true);
+    let ws = app.state::<WindowSession>();
+    if ws.is_update_installing_elsewhere(&app) {
+        return if manual {
+            Err(CoreError::new(ErrorCode::RepoBusy, "另一个窗口正在下载或安装更新"))
+        } else {
+            Ok(None)
+        };
+    }
+    if !manual && !ws.claim_auto_update(&app) {
+        return Ok(None);
+    }
     let found = updater(&app)?
         .check()
         .await
@@ -2265,9 +2279,13 @@ async fn update_check(app: AppHandle, state: State<'_, AppState>) -> CmdResult<O
     Ok(info)
 }
 
-/// Download and install the update found by the last check, reporting `update_progress`, then restart
+/// Download and install the update found by the last check, reporting `update_progress`, then restart.
+/// Serialized across all open Strand windows so only one window can download and install at a time.
 #[tauri::command]
 async fn update_install(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    let Some(install_guard) = app.state::<WindowSession>().try_lock_update_install(&app) else {
+        return Err(CoreError::new(ErrorCode::RepoBusy, "另一个窗口正在下载或安装更新"));
+    };
     let update = state
         .update
         .lock()
@@ -2301,6 +2319,7 @@ async fn update_install(app: AppHandle, state: State<'_, AppState>) -> CmdResult
         return Err(CoreError::new(ErrorCode::Network, msg).with_detail(serde_json::json!({ "source": source })));
     }
     strand_core::console::note("已安装更新，重新启动");
+    drop(install_guard);
     app.state::<WindowSession>().prepare_exit(&app);
     app.restart();
 }

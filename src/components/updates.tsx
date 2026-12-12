@@ -6,6 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, errOf, onUpdateProgress } from "../api/commands";
 import type { UpdateInfo } from "../api/types";
 import { settings } from "../settings";
+import { publish, share } from "../shared";
 import { t, tr } from "../i18n";
 
 type Phase =
@@ -17,13 +18,31 @@ type Phase =
   | { kind: "error"; info: UpdateInfo | null; message: string };
 
 const SKIP_KEY = "strand.skipUpdate";
-const skipped = () => {
+const skipListeners = new Set<(version: string) => void>();
+let skippedVersion = (() => {
   try {
-    return localStorage.getItem(SKIP_KEY);
+    return localStorage.getItem(SKIP_KEY) ?? "";
   } catch {
-    return null;
+    return "";
   }
-};
+})();
+const skipped = () => skippedVersion || null;
+
+// Share skipped update version across windows so skipping in one window dismisses/silences the others too
+share(
+  SKIP_KEY,
+  () => skippedVersion,
+  (v) => {
+    skippedVersion = v;
+    try {
+      if (v) localStorage.setItem(SKIP_KEY, v);
+      else localStorage.removeItem(SKIP_KEY);
+    } catch {
+      /* only for this session */
+    }
+    skipListeners.forEach((f) => f(v));
+  },
+);
 
 export function useUpdates({ say }: { say: (m: string) => void }) {
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
@@ -34,6 +53,16 @@ export function useUpdates({ say }: { say: (m: string) => void }) {
   useEffect(() => {
     api.appVersion().then(setVersion, () => {});
   }, []);
+  useEffect(() => {
+    const onSkip = (v: string) => {
+      if (!v) return;
+      setPhase((cur) => (cur.kind === "available" && cur.info.version === v ? { kind: "idle" } : cur));
+    };
+    skipListeners.add(onSkip);
+    return () => {
+      skipListeners.delete(onSkip);
+    };
+  }, []);
 
   /** manual: from settings or the palette, so report "up to date" and ignore a skipped version */
   const check = useCallback(
@@ -42,7 +71,7 @@ export function useUpdates({ say }: { say: (m: string) => void }) {
       busy.current = true;
       if (manual) setPhase({ kind: "checking" });
       try {
-        const info = await api.updateCheck();
+        const info = await api.updateCheck(manual);
         if (!info) {
           setPhase({ kind: "idle" });
           if (manual) sayRef.current(t("已经是最新版本"));
@@ -84,7 +113,13 @@ export function useUpdates({ say }: { say: (m: string) => void }) {
       // The desktop app restarts on its own; this only shows in the browser preview
       setPhase({ kind: "installing", info });
     } catch (e) {
-      setPhase({ kind: "error", info, message: errOf(e).message });
+      const err = errOf(e);
+      if (err.code === "REPO_BUSY") {
+        setPhase({ kind: "idle" });
+        sayRef.current(tr(err.message));
+      } else {
+        setPhase({ kind: "error", info, message: err.message });
+      }
     } finally {
       off();
     }
@@ -93,11 +128,13 @@ export function useUpdates({ say }: { say: (m: string) => void }) {
   const dismiss = useCallback(() => setPhase({ kind: "idle" }), []);
   const skip = useCallback(() => {
     if (phase.kind === "available") {
+      skippedVersion = phase.info.version;
       try {
-        localStorage.setItem(SKIP_KEY, phase.info.version);
+        localStorage.setItem(SKIP_KEY, skippedVersion);
       } catch {
         /* only for this session */
       }
+      publish(SKIP_KEY);
     }
     setPhase({ kind: "idle" });
   }, [phase]);

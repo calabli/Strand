@@ -166,8 +166,8 @@ export const api = {
     inTauri ? call("git_config_set", { scope, key, value }) : mock.gitConfigSet(scope, key, value),
   /** Turn the proxy on or off in a scope; off keeps the address (strand.httpProxy / strand.httpsProxy) */
   gitProxyEnable: (scope: ConfigScope, on: boolean): Promise<ConfigValue[]> => (inTauri ? call("git_proxy_enable", { scope, on }) : mock.gitProxyEnable(scope, on)),
-  /** Check for a newer version; null when up to date */
-  updateCheck: (): Promise<UpdateInfo | null> => (inTauri ? call("update_check") : mock.updateCheck()),
+  /** Check for a newer version; null when up to date. When manual is false, only one open window claims the startup prompt */
+  updateCheck: (manual = true): Promise<UpdateInfo | null> => (inTauri ? call("update_check", { manual }) : mock.updateCheck()),
   /** Download and install the update found by the last check, then restart (progress via onUpdateProgress) */
   updateInstall: (): Promise<void> => (inTauri ? call("update_install") : mock.updateInstall()),
   /** The app's version */
