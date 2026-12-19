@@ -190,6 +190,7 @@ export default function App() {
         {git?.ok && !r.booting && (
           <>
             <CloneWindow w={w} r={r} />
+            {dialog}
             <Balloons after={<UpdateCard u={updates} />} />
           </>
         )}

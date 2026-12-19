@@ -828,6 +828,8 @@ fn opens_types(toks: &[Tok], open: usize, parent: Option<BlockKind>, parens: i32
     // What the statement (or, inside parentheses, the item) before it starts with
     let mut depth = 0;
     let mut ternary = false;
+    // Past the start of the statement, when it has no `;` before it
+    let mut ended = false;
     for j in (open.saturating_sub(200)..open).rev() {
         let t = &toks[j];
         if t.is(")") || t.is("]") || t.is("}") {
@@ -843,9 +845,11 @@ fn opens_types(toks: &[Tok], open: usize, parent: Option<BlockKind>, parens: i32
             }
             depth -= 1;
         } else if depth == 0 {
-            if t.is(";") {
+            // `case 1: {` and `default: {` are blocks
+            if t.is(";") || t.word("case") || t.word("default") {
                 return false;
             }
+            ended |= toks[j + 1].line > t.line && !continues(t, &toks[j + 1]);
             if t.is(",") && parens > 0 {
                 return prev.is(":") && !ternary;
             }
@@ -855,7 +859,7 @@ fn opens_types(toks: &[Tok], open: usize, parent: Option<BlockKind>, parens: i32
             if names && (t.word("interface") || (t.word("type") && prev.is("="))) {
                 return true;
             }
-            if prev.is(":") && !ternary && (t.word("const") || t.word("let") || t.word("var") || t.word("function")) {
+            if prev.is(":") && !ternary && !ended && (t.word("const") || t.word("let") || t.word("var") || t.word("function")) {
                 return true;
             }
         }
@@ -1230,6 +1234,43 @@ const api = { load: (id: string) => call(id), save: (id: string) => (id ? put(id
             got,
             [("View", 3, 2), ("go", 2, 1), ("stop", 2, 0), ("one", 1, 0), ("two", 1, 0), ("typed", 2, 1), ("handle", 1, 1), ("load", 1, 1), ("save", 2, 1)]
         );
+    }
+
+    /// Without semicolons, a `const` in an earlier statement doesn't make a `case` or labeled block a type
+    #[test]
+    fn blocks_after_labels_without_semicolons() {
+        let src = r#"
+function f(k) {
+  switch (k) {
+    case 1:
+      const a = g
+      return a
+    case 2: {
+      const two = (x) => { if (x) { y() } }
+      return two
+    }
+    default: {
+      const other = (x) => x || 1
+      return other
+    }
+  }
+}
+const b = g
+outer: {
+  const inner = (x) => x && 1
+}
+const typed: {
+  run: (x: number) => Item
+} = { go: (x) => x }
+interface Props
+{
+  pick: (a: string) => Item
+}
+"#;
+        let f = funcs(LanguageType::TypeScript, src);
+        let mut got: Vec<_> = f.iter().map(|f| (f.0.as_str(), f.1)).collect();
+        got.sort();
+        assert_eq!(got, [("f", 3), ("go", 1), ("inner", 2), ("other", 2), ("two", 2)]);
     }
 
     /// Files cut off anywhere (an unfinished string, regex or comment, a backslash as the last byte) must not panic

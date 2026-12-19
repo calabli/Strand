@@ -183,8 +183,11 @@ impl Terminals {
         thread("wait")
             .spawn(move || {
                 let code = child.wait().ok().map(|s| s.exit_code());
-                drop(terms.lock().remove(&id));
+                // Closing can wait until the remaining output is read (Windows), so let the reader go on first, and don't
+                // hold the lock on the terminals meanwhile
                 output.update(|s| s.unlimited = true);
+                let term = terms.lock().remove(&id);
+                drop(term);
                 let _ = done_rx.recv_timeout(Duration::from_millis(500));
                 send(TermEvent::Exit { code });
             })

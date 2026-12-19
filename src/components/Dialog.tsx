@@ -47,11 +47,13 @@ export function useDialog() {
     setSpec(null);
     prev?.onCancel?.();
   }, []);
-  const close = useCallback(() => {
+  /** A dialog is done: close it, unless confirming it already opened the next one */
+  const close = useCallback((done: DialogSpec) => {
+    if (specRef.current !== done) return;
     specRef.current = null;
     setSpec(null);
   }, []);
-  const el = spec ? <Dialog key={spec.title} spec={spec} onClose={close} onCancel={cancel} /> : null;
+  const el = spec ? <Dialog key={spec.title} spec={spec} onClose={() => close(spec)} onCancel={cancel} /> : null;
   return [el, open, cancel] as const;
 }
 

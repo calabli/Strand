@@ -33,16 +33,23 @@ pub fn set(file: &Path, key: String, value: String) -> Result<()> {
         return Err(CoreError::new(ErrorCode::InvalidRange, "设置的格式不对"));
     }
     let fail = |e: std::io::Error| CoreError::git("保存设置失败", e);
-    let _turn = file_lock::lock_within(&file.with_extension("json.lock"), Duration::from_millis(500))
-        .map_err(fail)?
-        .ok_or_else(|| CoreError::new(ErrorCode::RepoBusy, "另一个窗口正在保存设置"))?;
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(fail)?;
+    }
+    let _turn = match file_lock::lock_within(&file.with_extension("json.lock"), Duration::from_millis(500)) {
+        Ok(Some(turn)) => Some(turn),
+        Ok(None) => return Err(CoreError::new(ErrorCode::RepoBusy, "另一个窗口正在保存设置")),
+        // No file locks here (some network folders): sharing without taking turns is better than not at all
+        Err(_) => None,
+    };
     let mut map = read(file)?;
     if map.get(&key) == Some(&value) {
         return Ok(());
     }
     map.insert(key, value);
     let json = serde_json::to_string(&map).map_err(|e| CoreError::git("保存设置失败", e))?;
-    let tmp = file.with_extension("json.tmp");
+    // Its own name per window, in case they save without taking turns
+    let tmp = file.with_extension(format!("json.{}.tmp", std::process::id()));
     std::fs::write(&tmp, json).map_err(fail)?;
     std::fs::rename(&tmp, file).map_err(fail)
 }
@@ -68,6 +75,16 @@ mod tests {
         let map = read(&file).unwrap();
         assert_eq!(map.len(), 8);
         assert!(map.values().all(|v| v == "4"), "{map:?}");
+    }
+
+    /// The lock can't be taken (here a folder is in its place): the setting is saved all the same
+    #[test]
+    fn saves_where_locks_do_not_work() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("settings.json");
+        std::fs::create_dir(d.path().join("settings.json.lock")).unwrap();
+        set(&file, "strand.lang".into(), "en".into()).unwrap();
+        assert_eq!(read(&file).unwrap()["strand.lang"], "en");
     }
 
     #[test]
