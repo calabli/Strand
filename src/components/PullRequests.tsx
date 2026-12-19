@@ -91,7 +91,10 @@ export function PullRequestsView({ hosting, refs, ask, onCheckout, onCreate, rel
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      // Counters, not elements: raising them now makes answers still on their way count as old
+      // eslint-disable-next-line react-hooks/exhaustive-deps
       loadSeq.current++;
+      // eslint-disable-next-line react-hooks/exhaustive-deps
       checksGen.current++;
     };
   }, []);
@@ -184,7 +187,10 @@ export function PullRequestsView({ hosting, refs, ask, onCheckout, onCreate, rel
                 onDoubleClick={() => void openUrl(p.url)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") void openUrl(p.url);
-                  if (e.key === " ") (e.preventDefault(), pick(p));
+                  if (e.key === " ") {
+                    e.preventDefault();
+                    pick(p);
+                  }
                 }}
               >
                 <div className="pr-line">
@@ -305,7 +311,10 @@ export function CreatePr({ hosting, refs, lastTitle, lastBody, ask, onClose, onC
         aria-label={title0}
         onKeyDown={(e) => {
           if (e.key === "Escape" && !busy) onClose();
-          if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) (e.preventDefault(), submit());
+          if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+            e.preventDefault();
+            submit();
+          }
         }}
       >
         <h2>{title0}</h2>

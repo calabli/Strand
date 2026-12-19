@@ -13,10 +13,14 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
 import { api, openUrl } from "../api/commands";
 import { t } from "../i18n";
+import { matches } from "../keymap";
 import { COMMIT_ICONS as I } from "./commitOps";
 import { MenuIcon } from "./Menu";
 
 const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+
+/** Report shown output after this many bytes, so each small piece doesn't cost a call */
+const ACK_BYTES = 32 * 1024;
 
 /** What App can ask of the terminal panel */
 export type TerminalHandle = {
@@ -224,10 +228,19 @@ const Pane = forwardRef<PaneHandle, { shown: boolean; onTitle: (title: string | 
       } catch {
         /* Hidden: use the default size until shown */
       }
+      // Output shown but not reported yet; reported to this shell only, even if another one has started since
+      let shell: number | null = null;
+      let shown = 0;
+      const ack = (size: number) => {
+        shown += size;
+        if (shell === null || shown < ACK_BYTES) return;
+        void api.termAck(shell, shown).catch(() => {});
+        shown = 0;
+      };
       api
         .termOpen(x.cols, x.rows, (e) => {
           if (!alive) return;
-          if (e.kind === "data") x.write(e.data);
+          if (e.kind === "data") x.write(e.data, () => ack(e.size));
           else {
             id.current = null;
             ended.current = true;
@@ -240,6 +253,8 @@ const Pane = forwardRef<PaneHandle, { shown: boolean; onTitle: (title: string | 
             if (!alive) return void api.termClose(n);
             if (ended.current) return;
             id.current = n;
+            shell = n;
+            ack(0);
             // The panel may have changed size while the shell was starting (resizes then had nowhere to go)
             void api.termResize(n, x.cols, x.rows).catch(() => {});
           },
@@ -267,6 +282,8 @@ const Pane = forwardRef<PaneHandle, { shown: boolean; onTitle: (title: string | 
     // Copy and paste the way terminals on each system do
     x.attachCustomKeyEventHandler((e) => {
       if (e.type !== "keydown") return true;
+      // Strand's shortcut that closes the panel: xterm would send the key to the shell and keep it from Strand
+      if (matches(e, "terminal")) return false;
       if (!isMac && e.ctrlKey && !e.altKey && !e.metaKey) {
         const k = e.key.toLowerCase();
         // Ctrl+W is the shell's (delete a word): Ctrl+Shift+W closes the terminal, as in Windows Terminal
@@ -288,7 +305,7 @@ const Pane = forwardRef<PaneHandle, { shown: boolean; onTitle: (title: string | 
     });
     // Keys typed in the terminal belong to the shell: keep Strand's Ctrl shortcuts (Windows, Linux) from taking them
     const keep = (e: KeyboardEvent) => {
-      if (!isMac && e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && e.key !== ",") e.stopPropagation();
+      if (!isMac && e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && e.key !== "," && !matches(e, "terminal")) e.stopPropagation();
     };
     el.addEventListener("keydown", keep);
 

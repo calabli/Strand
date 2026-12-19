@@ -70,6 +70,8 @@ interface Props {
   onOpenGitSettings?: () => void;
 }
 
+/** One empty list, so effects on the changes don't run on every render while the status is still being read */
+const NO_CHANGES: WorktreeStatus["changes"] = [];
 const DISCARD_ICON = "M4.5 2 1.5 5l3 3M1.5 5h7a4 4 0 0 1 0 8H6";
 const ADD_ICON = "M7 2.5v9M2.5 7h9";
 const IGNORE_ICON = "M7 12.5a5.5 5.5 0 1 0 0-11 5.5 5.5 0 0 0 0 11M3.1 3.1l7.8 7.8";
@@ -196,7 +198,7 @@ export function CommitPanel({ ref, repoPath, onWritten, status, disabled, active
   }, [repoPath]);
   const input = useRef<HTMLTextAreaElement>(null);
 
-  const changes = status?.changes ?? [];
+  const changes = status?.changes ?? NO_CHANGES;
   const untracked = status?.untracked ?? [];
   // Files whose lines were all unchecked by line checks count as unchecked
   const allOff = (p: string) => !!lineSel[p] && lineSel[p].excluded.length >= lineSel[p].all.length;

@@ -7,11 +7,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 let file: Record<string, string> = {};
 let writes: [string, string][] = [];
 let notify: (() => void) | null = null;
+/** Saving fails (another window holds the file) */
+let failing = false;
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (cmd: string, args?: { key: string; value: string }) => {
     if (cmd === "settings_shared_get") return Object.keys(file).length ? { ...file } : null;
     if (cmd === "settings_shared_set" && args) {
+      if (failing) throw new Error("busy");
       writes.push([args.key, args.value]);
       file[args.key] = args.value;
       return null;
@@ -55,6 +58,7 @@ beforeEach(() => {
   file = {};
   writes = [];
   notify = null;
+  failing = false;
 });
 afterEach(() => vi.useRealTimers());
 
@@ -66,6 +70,26 @@ describe("shared preferences", () => {
     await settle(200);
     expect(file["strand.x"]).toBe("mine");
     expect(x.w.applied).toEqual([]);
+  });
+
+  it("keeps this window's change when saving it fails", async () => {
+    file["strand.x"] = "old";
+    const { share, publish } = await loadShared();
+    const x = windowValue("old");
+    share("strand.x", x.current, x.apply);
+    await settle();
+    failing = true;
+    x.w.value = "new";
+    publish("strand.x");
+    await settle(200);
+    // The file still says "old": that isn't another window's change
+    notify?.();
+    await settle();
+    expect(x.w.value).toBe("new");
+    file["strand.x"] = "theirs";
+    notify?.();
+    await settle();
+    expect(x.w.value).toBe("theirs");
   });
 
   it("takes another window's value at start, and when the shell says the file changed", async () => {

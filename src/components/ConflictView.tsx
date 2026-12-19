@@ -240,8 +240,14 @@ export function ConflictView({ session, repo, onDone, onChanged, onLater, onAbor
       for (const c of changesOf(f)) {
         const m = markOf(next[f.path], c.id);
         if (m.custom || (c.mine && c.theirs)) continue;
-        if (c.mine && m.mine === "none") (n++, (next[f.path] = { ...next[f.path], [c.id]: { ...m, mine: "accept" } }));
-        if (c.theirs && m.theirs === "none") (n++, (next[f.path] = { ...next[f.path], [c.id]: { ...m, theirs: "accept" } }));
+        if (c.mine && m.mine === "none") {
+          n++;
+          next[f.path] = { ...next[f.path], [c.id]: { ...m, mine: "accept" } };
+        }
+        if (c.theirs && m.theirs === "none") {
+          n++;
+          next[f.path] = { ...next[f.path], [c.id]: { ...m, theirs: "accept" } };
+        }
       }
     }
     if (n === 0) return onError(t("没有可以自动接受的修改块"));
@@ -490,7 +496,11 @@ function MergeWindow(p: WinProps) {
     const A: string[] = [], B: string[] = [], C: string[] = [];
     for (const seg of file.segments) {
       if (seg.type === "context") {
-        for (const x of seg.lines) A.push(x), B.push(x), C.push(x);
+        for (const x of seg.lines) {
+          A.push(x);
+          B.push(x);
+          C.push(x);
+        }
         continue;
       }
       const ch = seg as Change;
@@ -543,7 +553,7 @@ function MergeWindow(p: WinProps) {
       first?.focus({ preventScroll: true });
     }, 0);
     return () => window.clearTimeout(t0);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+     
   }, [file.path]);
   // After marking, that button disappears and focus would fall to the page: move it to the remaining buttons of this change; once it's fully marked and auto-jumps, to the next change's buttons
   useEffect(() => {
@@ -597,9 +607,13 @@ function MergeWindow(p: WinProps) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (edit || (e.target instanceof HTMLElement && e.target.closest("textarea, input"))) return;
-      if (e.altKey && e.key === "ArrowDown") (e.preventDefault(), goTo(cur + 1));
-      else if (e.altKey && e.key === "ArrowUp") (e.preventDefault(), goTo(cur - 1));
-      else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") (e.preventDefault(), e.shiftKey ? p.onRedo() : p.onUndo());
+      const undo = (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z";
+      const step = e.altKey && e.key === "ArrowDown" ? 1 : e.altKey && e.key === "ArrowUp" ? -1 : 0;
+      if (!step && !undo) return;
+      e.preventDefault();
+      if (step) goTo(cur + step);
+      else if (e.shiftKey) p.onRedo();
+      else p.onUndo();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -620,7 +634,10 @@ function MergeWindow(p: WinProps) {
   for (const seg of file.segments) {
     if (seg.type === "context") {
       for (const t of seg.lines) {
-        a++, b++, c++, (y += ROW_H);
+        a++;
+        b++;
+        c++;
+        y += ROW_H;
         rows.push(
           <div className="tri-ln" key={`x${y}`}>
             <span className="n">{a}</span>

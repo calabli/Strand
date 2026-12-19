@@ -1184,14 +1184,15 @@ export function onUpdateProgress(cb: (p: UpdateProgress) => void): () => void {
 export function updateCheck(): Promise<UpdateInfo | null> {
   return delay({ version: "0.2.0", current: "0.1.0", notes: "- Git settings: user name, email, proxy\n- Automatic updates", date: "2026-11-15T08:00:00Z" });
 }
-export async function updateInstall(): Promise<void> {
+export async function updateDownload(): Promise<void> {
   const total = 5_300_000;
   for (let d = 0; d <= total; d += 530_000) {
     updateListeners.forEach((cb) => cb({ downloaded: d, total }));
     await new Promise((r) => setTimeout(r, 200));
   }
-  // The real app restarts here; the preview just stays
 }
+// The real app restarts here; the preview just stays
+export const updateInstall = () => delay<void>(undefined);
 
 export const submoduleList = () =>
   delay<Submodule[]>([
@@ -1462,7 +1463,7 @@ const mockPrompt = "\x1b[32mstrand-app\x1b[0m \x1b[34mfeature/commit-graph\x1b[0
 export function termOpen(_cols: number, _rows: number, emit: (e: import("./types").TermEvent) => void): Promise<number> {
   const id = ++mockTermNext;
   mockTerms.set(id, { line: "", emit });
-  setTimeout(() => emit({ kind: "data", data: "示例终端（浏览器预览里只能用 pwd、ls、echo、sleep、clear、exit）\r\n" + mockPrompt }), 30);
+  setTimeout(() => emit({ kind: "data", data: "示例终端（浏览器预览里只能用 pwd、ls、echo、sleep、clear、exit）\r\n" + mockPrompt, size: 0 }), 30);
   return delay(id);
 }
 export function termWrite(id: number, data: string): Promise<void> {
@@ -1474,7 +1475,7 @@ export function termWrite(id: number, data: string): Promise<void> {
       if (ch === "\x03") {
         clearTimeout(t.sleeping);
         t.sleeping = undefined;
-        t.emit({ kind: "data", data: "^C\r\n" + mockPrompt });
+        t.emit({ kind: "data", data: "^C\r\n" + mockPrompt, size: 0 });
       }
       continue;
     }
@@ -1483,16 +1484,16 @@ export function termWrite(id: number, data: string): Promise<void> {
       t.line = "";
       let out = "";
       if (cmd === "exit") {
-        t.emit({ kind: "data", data: "\r\n" });
+        t.emit({ kind: "data", data: "\r\n", size: 0 });
         mockTerms.delete(id);
         setTimeout(() => t.emit({ kind: "exit", code: 0 }), 10);
         return Promise.resolve();
       }
       if (cmd === "sleep") {
-        t.emit({ kind: "data", data: "\r\n" });
+        t.emit({ kind: "data", data: "\r\n", size: 0 });
         t.sleeping = setTimeout(() => {
           t.sleeping = undefined;
-          t.emit({ kind: "data", data: mockPrompt });
+          t.emit({ kind: "data", data: mockPrompt, size: 0 });
         }, (Number(args[0]) || 30) * 1000);
         continue;
       }
@@ -1501,18 +1502,18 @@ export function termWrite(id: number, data: string): Promise<void> {
       else if (cmd === "ls") out = "\r\n\x1b[34msrc\x1b[0m  \x1b[34mdocs\x1b[0m  README.md  package.json";
       else if (cmd === "echo") out = "\r\n" + args.join(" ");
       else if (cmd) out = `\r\n${cmd}: command not found`;
-      t.emit({ kind: "data", data: (cmd === "clear" ? out : out + "\r\n") + mockPrompt });
+      t.emit({ kind: "data", data: (cmd === "clear" ? out : out + "\r\n") + mockPrompt, size: 0 });
     } else if (ch === "\x7f") {
       if (t.line) {
         t.line = t.line.slice(0, -1);
-        t.emit({ kind: "data", data: "\b \b" });
+        t.emit({ kind: "data", data: "\b \b", size: 0 });
       }
     } else if (ch === "\x03") {
       t.line = "";
-      t.emit({ kind: "data", data: "^C\r\n" + mockPrompt });
+      t.emit({ kind: "data", data: "^C\r\n" + mockPrompt, size: 0 });
     } else if (ch >= " ") {
       t.line += ch;
-      t.emit({ kind: "data", data: ch });
+      t.emit({ kind: "data", data: ch, size: 0 });
     }
   }
   return Promise.resolve();

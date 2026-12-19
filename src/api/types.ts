@@ -1083,5 +1083,5 @@ export interface DirEntry {
   files: number;
 }
 
-/** Built-in terminal: shell output, or the shell ended (exit code when known) */
-export type TermEvent = { kind: "data"; data: string } | { kind: "exit"; code: number | null };
+/** Built-in terminal: shell output (with its size in bytes, to acknowledge once shown), or the shell ended (exit code when known) */
+export type TermEvent = { kind: "data"; data: string; size: number } | { kind: "exit"; code: number | null };

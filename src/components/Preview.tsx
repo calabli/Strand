@@ -322,6 +322,7 @@ function PluginFrame({ plugin, path, rev, reloadKey }: PreviewInput & { plugin: 
     const name = path.slice(path.lastIndexOf("/") + 1);
     const bytes = b.buf.slice(0);
     w.postMessage({ type: "strand:file", apiVersion: 1, name, path, ext: extOf(path), rev, size: bytes.byteLength, bytes, theme: isDark() ? "dark" : "light", lang }, "*", [bytes]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the plugin is told again when the language changes
   }, [ready, b.buf, path, rev, lang]);
 
   useEffect(() => {

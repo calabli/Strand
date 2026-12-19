@@ -820,7 +820,7 @@ export function GitConfigSection({ repoOpen }: { repoOpen: boolean }) {
   const [loadErr, setLoadErr] = useState<string | null>(null);
   useEffect(() => {
     api.gitConfigGet().then(setValues, (e) => setLoadErr(errOf(e).message));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+     
   }, [repoOpen]);
   useEffect(() => {
     if (!repoOpen) setScope("global");

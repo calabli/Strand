@@ -20,10 +20,10 @@ use strand_core::rebase::{RebaseRange, RebaseResult, Step};
 use strand_core::oplog::{OpInfo, OpKind, OpList, OpScope, Snapshot};
 use strand_core::conflict::{ChangeMark, FinishResult, MergeSession, Side};
 use strand_core::remote::{self, Cancel, FetchResult, PullMode, PullResult, PushOptions, PushPreview};
+use strand_core::terminal;
 use strand_core::{CoreError, ErrorCode, Session};
 use tauri::{AppHandle, Emitter, Manager, State};
 
-mod terminal;
 mod windows;
 use windows::WindowSession;
 
@@ -42,6 +42,8 @@ struct AppState {
     net_busy: AtomicBool,
     /// The update found by the last check, kept for installing
     update: Mutex<Option<tauri_plugin_updater::Update>>,
+    /// A downloaded update waiting to be installed: its signature and the package
+    update_package: Mutex<Option<(String, Vec<u8>)>>,
 }
 
 struct TaskGuard {
@@ -816,12 +818,19 @@ async fn term_open(
 ) -> CmdResult<u32> {
     let dir = repo_path(&state)?;
     let terms = Arc::clone(&terms);
-    blocking(move || terms.open(&dir, cols, rows, on_event)).await
+    blocking(move || terms.open(&dir, cols, rows, move |e| on_event.send(e).is_ok())).await
 }
 
+/// Typed text for a terminal. Runs on the UI thread so keys stay in order; it only queues them
 #[tauri::command]
 fn term_write(terms: State<'_, Arc<terminal::Terminals>>, id: u32, data: String) -> CmdResult<()> {
     terms.write(id, &data)
+}
+
+/// The terminal panel has shown `size` bytes of output: more may come
+#[tauri::command]
+fn term_ack(terms: State<'_, Arc<terminal::Terminals>>, id: u32, size: usize) {
+    terms.ack(id, size)
 }
 
 #[tauri::command]
@@ -1494,53 +1503,24 @@ async fn file_textconv(state: State<'_, AppState>, path: String, rev: Option<Str
         .map_err(|e| CoreError::git("后台任务异常结束", e))?
 }
 
-/// The settings every window shares: `settings.json` in the app data folder (`settings-dev.json` for debug builds, so
-/// test runs don't change an installed copy's). Each window is its own process, so the WebView's storage events don't
-/// reach the others. The file mirrors a few UI storage keys (`strand.settings`, `strand.lang`, `strand.keys`) as a
-/// JSON object of strings; a window writes its key on every change, and every process watches the file and tells its
-/// window when it changes ([`setup_shared_watch`]).
+/// The settings every window shares (`strand_core::shared_settings`): `settings.json` in the app data folder
+/// (`settings-dev.json` for debug builds, so test runs don't change an installed copy's)
 fn shared_settings_file(app: &AppHandle) -> CmdResult<std::path::PathBuf> {
     let name = if cfg!(debug_assertions) { "settings-dev.json" } else { "settings.json" };
     app.path().app_data_dir().map(|d| d.join(name)).map_err(|e| CoreError::git("找不到应用数据文件夹", e))
 }
 
-/// The shared keys and their values. 0.1.16 stored the settings object itself, without keys: read as `strand.settings`.
-fn read_shared(file: &std::path::Path) -> std::collections::BTreeMap<String, String> {
-    let Ok(text) = std::fs::read_to_string(file) else { return Default::default() };
-    let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text) else { return Default::default() };
-    if !map.is_empty() && !map.keys().any(|k| k.starts_with("strand.")) {
-        return [("strand.settings".to_string(), text)].into();
-    }
-    map.into_iter().filter_map(|(k, v)| Some((k, v.as_str()?.to_string()))).collect()
-}
-
 /// The shared keys, or nothing before any window has written them
 #[tauri::command]
-fn settings_shared_get(app: AppHandle) -> Option<std::collections::BTreeMap<String, String>> {
-    let map = read_shared(&shared_settings_file(&app).ok()?);
-    (!map.is_empty()).then_some(map)
+fn settings_shared_get(app: AppHandle) -> CmdResult<Option<std::collections::BTreeMap<String, String>>> {
+    let map = strand_core::shared_settings::read(&shared_settings_file(&app)?)?;
+    Ok((!map.is_empty()).then_some(map))
 }
 
-/// Save one shared key (a `strand.` storage key, at most 128 KB), keeping the others. Written to a temporary file and
-/// renamed into place, so a window reading at the same moment never sees half a file.
+/// Save one shared key, keeping the others
 #[tauri::command]
 fn settings_shared_set(app: AppHandle, key: String, value: String) -> CmdResult<()> {
-    if !key.starts_with("strand.") || key.len() > 64 || value.len() > 128 << 10 {
-        return Err(CoreError::new(ErrorCode::InvalidRange, "设置的格式不对"));
-    }
-    let file = shared_settings_file(&app)?;
-    let mut map = read_shared(&file);
-    if map.get(&key) == Some(&value) {
-        return Ok(());
-    }
-    map.insert(key, value);
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| CoreError::git("保存设置失败", e))?;
-    }
-    let json = serde_json::to_string(&map).map_err(|e| CoreError::git("保存设置失败", e))?;
-    let tmp = file.with_extension(format!("json.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, json).map_err(|e| CoreError::git("保存设置失败", e))?;
-    std::fs::rename(&tmp, &file).map_err(|e| CoreError::git("保存设置失败", e))
+    strand_core::shared_settings::set(&shared_settings_file(&app)?, key, value)
 }
 
 /// Kept alive for the life of the process
@@ -2240,7 +2220,14 @@ fn updater(app: &AppHandle) -> CmdResult<tauri_plugin_updater::Updater> {
     use tauri_plugin_updater::UpdaterExt;
     let err = |e: tauri_plugin_updater::Error| CoreError::new(ErrorCode::Network, "检查更新失败").with_detail(serde_json::json!({ "source": e.to_string() }));
     #[allow(unused_mut)]
-    let mut b = app.updater_builder().timeout(Duration::from_secs(30));
+    let mut b = app.updater_builder().timeout(Duration::from_secs(30)).on_before_exit({
+        // On Windows installing exits the app right away: have the open repository come back on the next launch
+        let app = app.clone();
+        move || {
+            app.state::<WindowSession>().prepare_exit(&app);
+            app.cleanup_before_exit();
+        }
+    });
     #[cfg(debug_assertions)]
     if let Some(u) = std::env::var("STRAND_UPDATE_ENDPOINT").ok().and_then(|u| u.parse().ok()) {
         b = b.endpoints(vec![u]).map_err(err)?;
@@ -2279,49 +2266,75 @@ async fn update_check(app: AppHandle, state: State<'_, AppState>, manual: Option
     Ok(info)
 }
 
-/// Download and install the update found by the last check, reporting `update_progress`, then restart.
-/// Serialized across all open Strand windows so only one window can download and install at a time.
-#[tauri::command]
-async fn update_install(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
-    let Some(install_guard) = app.state::<WindowSession>().try_lock_update_install(&app) else {
-        return Err(CoreError::new(ErrorCode::RepoBusy, "另一个窗口正在下载或安装更新"));
+fn update_failed(e: &tauri_plugin_updater::Error) -> CoreError {
+    let source = e.to_string();
+    let msg = if source.to_lowercase().contains("signature") {
+        "更新包的签名对不上，没有安装（可能被替换过）"
+    } else {
+        "下载或安装更新失败"
     };
+    CoreError::new(ErrorCode::Network, msg).with_detail(serde_json::json!({ "source": source }))
+}
+
+/// The update found by the last check, and the lock that lets only one window download or install at a time
+fn update_turn(app: &AppHandle, state: &AppState) -> CmdResult<(tauri_plugin_updater::Update, windows::UpdateInstallGuard)> {
+    let guard = app.state::<WindowSession>().try_lock_update_install(app).ok_or_else(|| CoreError::new(ErrorCode::RepoBusy, "另一个窗口正在下载或安装更新"))?;
     let update = state
         .update
         .lock()
         .map_err(|_| CoreError::new(ErrorCode::RepoBusy, "更新状态不可用"))?
-        .take()
+        .clone()
         .ok_or_else(|| CoreError::new(ErrorCode::NotFound, "没有可以安装的更新，先检查更新"))?;
+    Ok((update, guard))
+}
+
+/// Download the update found by the last check, reporting `update_progress`; kept until `update_install`.
+/// Nothing to do when it's already downloaded.
+#[tauri::command]
+async fn update_download(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    let (update, _guard) = update_turn(&app, &state)?;
+    let have = |p: &Option<(String, Vec<u8>)>| p.as_ref().is_some_and(|(sig, _)| *sig == update.signature);
+    if state.update_package.lock().is_ok_and(|p| have(&p)) {
+        return Ok(());
+    }
     let mut downloaded: u64 = 0;
     let mut last = Instant::now() - Duration::from_secs(1);
     let a = app.clone();
-    let res = update
-        .download_and_install(
-            move |chunk, total| {
-                downloaded += chunk as u64;
-                if last.elapsed() >= Duration::from_millis(100) || total == Some(downloaded) {
-                    last = Instant::now();
-                    let _ = a.emit("update_progress", UpdateProgress { downloaded, total });
-                }
-            },
-            || {},
-        )
-        .await;
-    if let Err(e) = res {
-        // Put the pending update back so clicking Retry in the UI works without re-checking
-        if let Ok(mut g) = state.update.lock()
-            && g.is_none()
-        {
-            *g = Some(update);
+    let on_chunk = move |chunk: usize, total| {
+        downloaded += chunk as u64;
+        if last.elapsed() >= Duration::from_millis(100) || total == Some(downloaded) {
+            last = Instant::now();
+            let _ = a.emit("update_progress", UpdateProgress { downloaded, total });
         }
-        let source = e.to_string();
-        let msg = if source.to_lowercase().contains("signature") { "更新包的签名对不上，没有安装（可能被替换过）" } else { "下载或安装更新失败" };
-        return Err(CoreError::new(ErrorCode::Network, msg).with_detail(serde_json::json!({ "source": source })));
-    }
+    };
+    let package = update.download(on_chunk, || {}).await.map_err(|e| update_failed(&e))?;
+    *state.update_package.lock().map_err(|_| CoreError::new(ErrorCode::RepoBusy, "更新状态不可用"))? = Some((update.signature, package));
+    Ok(())
+}
+
+/// Install the downloaded update and restart. The UI asks about unsaved edits and running terminals before calling this.
+#[tauri::command]
+async fn update_install(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    let (update, guard) = update_turn(&app, &state)?;
+    let (_, package) = state
+        .update_package
+        .lock()
+        .map_err(|_| CoreError::new(ErrorCode::RepoBusy, "更新状态不可用"))?
+        .take_if(|(sig, _)| *sig == update.signature)
+        .ok_or_else(|| CoreError::new(ErrorCode::NotFound, "没有可以安装的更新，先检查更新"))?;
+    // On Windows this starts the installer and exits
+    blocking(move || update.install(package).map_err(|e| update_failed(&e))).await?;
     strand_core::console::note("已安装更新，重新启动");
-    drop(install_guard);
+    drop(guard);
     app.state::<WindowSession>().prepare_exit(&app);
     app.restart();
+}
+
+/// Repositories in other Strand windows that installing an update closes: the Windows installer ends every running
+/// Strand; on macOS the other windows go on running
+#[tauri::command]
+fn update_closes_windows(app: AppHandle) -> Vec<String> {
+    if cfg!(windows) { WindowSession::open_elsewhere(&app) } else { Vec::new() }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2373,6 +2386,7 @@ pub fn run(adopted: Option<u128>) {
         .invoke_handler(tauri::generate_handler![
             term_open,
             term_write,
+            term_ack,
             term_resize,
             term_close,
             term_busy,
@@ -2464,7 +2478,9 @@ pub fn run(adopted: Option<u128>) {
             git_config_set,
             git_proxy_enable,
             update_check,
+            update_download,
             update_install,
+            update_closes_windows,
             changelists_get,
             changelists_set,
             diff_commit,

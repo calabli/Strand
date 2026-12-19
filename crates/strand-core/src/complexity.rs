@@ -6,7 +6,7 @@
 //! TypeScript, Dart) that's `name(…) … {`, not after `if`, `while` and the like; Go, Rust, Kotlin, Swift and PHP also need
 //! their keyword (`func`, `fn`, `fun`, `function`), and Python is `def name(…):` with the indented block as body.
 //! JavaScript and TypeScript arrow functions count when they're named (`const f = (…) => {`); anonymous ones belong to
-//! the function they're written in.
+//! the function they're written in, and function types (`onClose: () => void;`) aren't functions.
 //!
 //! Cyclomatic complexity starts at 1 and adds one for each `if`, loop, `case`, `catch`, `&&`, `||` and `?:`, each arm
 //! of a Rust `match` and each branch of a Kotlin `when` (not the catch-all ones). Lines are the lines with code on
@@ -327,8 +327,9 @@ fn tokenize<'a>(src: &'a str, sx: &Syntax) -> Vec<Tok<'a>> {
         }
         let start = i;
         let (tline, col) = (line, (i - line_start) as u32);
+        // A backslash at the end of the file escapes nothing: `end` can then be one past it
         let push = |toks: &mut Vec<Tok<'a>>, kind, end: usize, space: &mut bool| {
-            toks.push(Tok { kind, text: &src[start..end], line: tline, col, space: *space });
+            toks.push(Tok { kind, text: &src[start..end.min(n)], line: tline, col, space: *space });
             *space = false;
         };
         // Rust: a lifetime or a char
@@ -540,6 +541,8 @@ enum BlockKind {
     Plain,
     Match,
     When,
+    /// TypeScript: the members of an interface or an object type, where `name: (a) => b` declares a type, not a function
+    Types,
 }
 
 struct Frame {
@@ -550,6 +553,8 @@ struct Frame {
     parens: i32,
     /// Opened inside parentheses (an object or a lambda in an argument or default value)
     in_parens: bool,
+    /// A function waiting for its body while its return type is read: `function f(): { a: string } {`
+    waiting: Option<Pending>,
 }
 
 /// A name and parameter list waiting for a `{`
@@ -577,7 +582,7 @@ struct Candidate {
 
 fn brace_functions(toks: &[Tok], sx: &Syntax) -> Vec<Function> {
     let mut found: Vec<Function> = Vec::new();
-    let mut stack = vec![Frame { func: None, kind: BlockKind::Plain, parens: 0, in_parens: false }];
+    let mut stack = vec![Frame { func: None, kind: BlockKind::Plain, parens: 0, in_parens: false, waiting: None }];
     let mut pending: Option<Pending> = None;
     // Parameter lists being read, each in the block (stack depth) it started in, so a call's `(` doesn't pair with a `)` inside a callback passed to it
     let mut candidates: Vec<Candidate> = Vec::new();
@@ -620,6 +625,7 @@ fn brace_functions(toks: &[Tok], sx: &Syntax) -> Vec<Function> {
                 }
                 // A named arrow function, or one passed to a call that is given a name; with a block body it waits for its `{`,
                 // with an expression body it ends where the expression does
+                "=>" if sx.js && stack.last().is_some_and(|f| f.kind == BlockKind::Types) => continue,
                 "=>" if sx.js && (parens == 0 || parens == 1) => {
                     let p = if parens == 0 { named_arrow(toks, i) } else { wrapped_arrow(toks, i) };
                     if let Some(p) = p {
@@ -638,6 +644,12 @@ fn brace_functions(toks: &[Tok], sx: &Syntax) -> Vec<Function> {
                     }
                     continue;
                 }
+                "{" if sx.js && opens_types(toks, i, stack.last().map(|f| f.kind), parens) => {
+                    // A function's return type keeps the function waiting for its body
+                    let waiting = pending.take().filter(|p| p.locked && parens == p.depth);
+                    stack.push(Frame { func: None, kind: BlockKind::Types, parens: 0, in_parens: parens > 0, waiting });
+                    continue;
+                }
                 "{" => {
                     let func = match pending.take() {
                         Some(p) if parens == p.depth => {
@@ -650,7 +662,7 @@ fn brace_functions(toks: &[Tok], sx: &Syntax) -> Vec<Function> {
                         candidates.pop();
                     }
                     let kind = if func.is_some() { BlockKind::Plain } else { block_kind(toks, i, sx) };
-                    stack.push(Frame { func, kind, parens: 0, in_parens: parens > 0 });
+                    stack.push(Frame { func, kind, parens: 0, in_parens: parens > 0, waiting: None });
                     continue;
                 }
                 "}" => {
@@ -661,6 +673,10 @@ fn brace_functions(toks: &[Tok], sx: &Syntax) -> Vec<Function> {
                         }
                         // Lists started inside the block end with it
                         candidates.retain(|c| c.frame <= stack.len());
+                        if frame.waiting.is_some() {
+                            pending = frame.waiting;
+                            continue;
+                        }
                         if frame.in_parens {
                             continue;
                         }
@@ -755,11 +771,96 @@ fn function_name(toks: &[Tok], open: usize, sx: &Syntax) -> Option<(String, u32)
 /// `f: async x => {`, `const f = (a: A): B => {`
 fn named_arrow(toks: &[Tok], arrow: usize) -> Option<Pending> {
     let (k, params) = arrow_params(toks, arrow)?;
-    if !(toks[k].is("=") || toks[k].is(":")) {
+    if toks[k].is(":") && declares_type(toks, arrow) {
         return None;
     }
-    let name = toks.get(k.checked_sub(1)?).filter(|t| t.kind == Kind::Word)?;
+    let mut at = k.checked_sub(1)?;
+    if toks[k].is("=") {
+        let before = at.checked_sub(1).map(|b| &toks[b]);
+        // `type F = (a: A) => B`
+        if before.is_some_and(|b| b.word("type")) {
+            return None;
+        }
+        // `const f: (a: A) => B = (a) => …`: the name is before the type
+        if before.is_some_and(|b| b.is("=>")) {
+            let (colon, _) = arrow_params(toks, at - 1)?;
+            if !toks[colon].is(":") {
+                return None;
+            }
+            at = colon.checked_sub(1)?;
+        }
+    } else if !toks[k].is(":") {
+        return None;
+    }
+    let name = toks.get(at).filter(|t| t.kind == Kind::Word)?;
     Some(Pending { name: name.text.to_string(), line: name.line, params, tail: 0, locked: false, depth: 0 })
+}
+
+/// Whether the arrow after `name: (…)` is in a type rather than a function in an object: its "body" ends with `;` (object
+/// members end with `,`), is followed by `=` (a typed variable), or is the name of a built-in type
+fn declares_type(toks: &[Tok], arrow: usize) -> bool {
+    const TYPES: &[&str] = &["void", "string", "number", "boolean", "unknown", "any", "never", "object", "bigint", "symbol"];
+    let Some(body) = toks.get(arrow + 1) else { return true };
+    let after = toks.get(arrow + 2);
+    if body.is("{") {
+        return false;
+    }
+    if body.kind == Kind::Word && TYPES.contains(&body.text) && after.is_none_or(|a| a.kind == Kind::Punct && !a.is("(") || a.line > body.line) {
+        return true;
+    }
+    if body.word("Promise") && after.is_some_and(|a| a.is("<")) || after.is_some_and(|a| a.is("=")) {
+        return true;
+    }
+    toks.get(expression_end(toks, arrow + 1)).is_some_and(|t| t.is(";"))
+}
+
+/// Whether the `{` at `open` starts an interface or an object type (TypeScript). `parent` is the kind of the block it's in
+/// and `parens` the parentheses open there.
+fn opens_types(toks: &[Tok], open: usize, parent: Option<BlockKind>, parens: i32) -> bool {
+    if parent == Some(BlockKind::Types) {
+        return true;
+    }
+    let Some(prev) = open.checked_sub(1).map(|k| &toks[k]) else { return false };
+    // `A & {`, `A | {`, `useState<{`, `x as {`
+    if prev.is("&") || prev.is("|") || prev.is("<") || prev.word("as") {
+        return true;
+    }
+    // What the statement (or, inside parentheses, the item) before it starts with
+    let mut depth = 0;
+    let mut ternary = false;
+    for j in (open.saturating_sub(200)..open).rev() {
+        let t = &toks[j];
+        if t.is(")") || t.is("]") || t.is("}") {
+            // The end of an earlier block or statement, not a destructuring pattern being typed
+            if depth == 0 && t.is("}") && !toks[j + 1].is(":") && !toks[j + 1].is("=") {
+                return false;
+            }
+            depth += 1;
+        } else if t.is("(") || t.is("[") || t.is("{") {
+            if depth == 0 {
+                // `(a, b: {` and `({ a }: {` are parameters; `f(c ? a : {` isn't
+                return t.is("(") && parens > 0 && prev.is(":") && !ternary;
+            }
+            depth -= 1;
+        } else if depth == 0 {
+            if t.is(";") {
+                return false;
+            }
+            if t.is(",") && parens > 0 {
+                return prev.is(":") && !ternary;
+            }
+            // `a?: {` is an optional member
+            ternary |= t.is("?") && !toks[j + 1].is(":");
+            let names = toks.get(j + 1).is_some_and(|n| n.kind == Kind::Word) && !j.checked_sub(1).is_some_and(|b| toks[b].is("."));
+            if names && (t.word("interface") || (t.word("type") && prev.is("="))) {
+                return true;
+            }
+            if prev.is(":") && !ternary && (t.word("const") || t.word("let") || t.word("var") || t.word("function")) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The parameters of the arrow function whose `=>` is at `arrow`: (the token index before them, their count)
@@ -1103,6 +1204,48 @@ export function App({ a }: Props) {
             got,
             [("App", 3, 11, 1), ("onSave", 3, 3, 1), ("total", 2, 1, 0), ("label", 2, 1, 1), ("pick", 2, 1, 1)]
         );
+    }
+
+    #[test]
+    fn typescript_types_are_not_functions() {
+        let src = r#"
+interface Props {
+  onClose: () => void;
+  pick: (a: string, b: number) => Item
+  nested: { run: (x: number) => Item, stop(): { ok: boolean } };
+}
+type F = (a: string) => Item;
+type Host = { open: (to: Place) => Item };
+export function View({ a, b }: { a: string; b: (x: number) => Item }, opts: { done: () => Item }): { ok: boolean } {
+  if (a) return run({ go: (x) => x && b(x), stop: () => { if (a) {} } });
+  return a ? { one: () => a } : { two: () => a };
+}
+const typed: (a: number) => number = (a) => a || 1;
+class C { cb: (x: number) => Item; handle = (x: number) => x; }
+const api = { load: (id: string) => call(id), save: (id: string) => (id ? put(id) : null) };
+"#;
+        let f = funcs(LanguageType::TypeScript, src);
+        let got: Vec<_> = f.iter().map(|f| (f.0.as_str(), f.1, f.3)).collect();
+        assert_eq!(
+            got,
+            [("View", 3, 2), ("go", 2, 1), ("stop", 2, 0), ("one", 1, 0), ("two", 1, 0), ("typed", 2, 1), ("handle", 1, 1), ("load", 1, 1), ("save", 2, 1)]
+        );
+    }
+
+    /// Files cut off anywhere (an unfinished string, regex or comment, a backslash as the last byte) must not panic
+    #[test]
+    fn unfinished_sources_do_not_panic() {
+        use LanguageType as L;
+        for l in [L::C, L::CSharp, L::Java, L::JavaScript, L::Tsx, L::Dart, L::Php, L::Swift, L::Go, L::Rust, L::Kotlin, L::Python] {
+            for s in ["int a = \"abc\\", "x = /ab\\", "x = /[\\", "'\\", "`a\\", "@\"a\\", "\"\"\"a\\", "r#\"a", "#define X \\", "/* a", "'提"] {
+                functions_in(s, l);
+            }
+            let src = "fn f(a: &'a str) { let s = \"\\提\"; g(r#\"x\"#, '\\n', /[/\\]/g, `${a}`) } /* 交 */ const h = (b) => b ? {} : [];\n";
+            for (i, _) in src.char_indices() {
+                functions_in(&src[..i], l);
+                functions_in(&src[i..], l);
+            }
+        }
     }
 
     #[test]

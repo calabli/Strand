@@ -34,6 +34,8 @@ jobs:
           cache: pnpm
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
 
@@ -47,15 +49,19 @@ jobs:
 
       - run: pnpm typecheck
 
+      - run: pnpm lint
+
       - run: pnpm test:web
 
       - run: cargo test -p strand-core
 
-      # The desktop shell still has to compile on every push; installers are only built for releases (below).
+      # The desktop shell has to compile and pass its checks on every push; installers are only built for releases (below).
       # It embeds the built frontend, so build that first.
       - run: pnpm build
 
-      - run: cargo check -p strand --locked
+      - run: cargo test -p strand --locked
+
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   # The core again on Windows: paths, processes and file locking differ. Git for Windows turns core.autocrlf on in its
   # system config; the tests' own git calls ignore it while Strand's would read it, and most tests compare file contents

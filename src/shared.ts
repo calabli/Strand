@@ -41,10 +41,13 @@ export function publish(key: string) {
   e.timer = setTimeout(() => {
     e.timer = undefined;
     const value = e.current();
+    const before = e.seen;
     e.seen = value;
     invoke("settings_shared_set", { key, value })
       .catch(() => {
-        /* Other windows just won't see this change until they restart */
+        // The file still has the older value: don't take it for another window's change. Other windows just won't see
+        // this one until the next
+        e.seen = before ?? value;
       })
       .finally(() => e.busy--);
   }, WRITE_MS);
@@ -79,9 +82,10 @@ async function sync() {
     if (e.busy) continue;
     const v = map?.[key];
     if (v === undefined) publish(key); // Nobody shared it yet: start from this window's value
-    else if (v !== e.seen && v !== e.current()) {
+    else {
+      const news = v !== e.seen && v !== e.current();
       e.seen = v;
-      e.apply(v);
+      if (news) e.apply(v);
     }
   }
 }

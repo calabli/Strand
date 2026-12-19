@@ -5308,7 +5308,6 @@ name = "strand"
 version = "0.1.24"
 dependencies = [
  "notify",
- "portable-pty",
  "serde",
  "serde_json",
  "strand-core",
@@ -5329,6 +5328,7 @@ dependencies = [
  "gix",
  "notify",
  "notify-debouncer-mini",
+ "portable-pty",
  "rayon",
  "regex",
  "serde",

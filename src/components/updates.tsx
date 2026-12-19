@@ -1,5 +1,5 @@
 // App updates: check GitHub Releases for a newer version (on startup when "check for updates automatically" is on,
-// or from settings and the command palette), then download, install and restart. The updater verifies the package
+// or from settings and the command palette), then download, ask about unsaved work, install and restart. The updater verifies the package
 // signature before installing. A card at the bottom right shows the new version, its notes and download progress.
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -14,6 +14,8 @@ type Phase =
   | { kind: "checking" }
   | { kind: "available"; info: UpdateInfo }
   | { kind: "downloading"; info: UpdateInfo; downloaded: number; total: number | null }
+  /** Downloaded; the user put off the restart */
+  | { kind: "ready"; info: UpdateInfo }
   | { kind: "installing"; info: UpdateInfo }
   | { kind: "error"; info: UpdateInfo | null; message: string };
 
@@ -44,12 +46,23 @@ share(
   },
 );
 
-export function useUpdates({ say }: { say: (m: string) => void }) {
+export function useUpdates({
+  say,
+  confirmRestart,
+}: {
+  say: (m: string) => void;
+  /** Ask about what a restart would lose (unsaved edits, running programs); resolves true to go ahead */
+  confirmRestart: () => Promise<boolean>;
+}) {
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const [version, setVersion] = useState<string | null>(null);
   const busy = useRef(false);
   const sayRef = useRef(say);
   sayRef.current = say;
+  const confirmRef = useRef(confirmRestart);
+  confirmRef.current = confirmRestart;
+  const phaseRef = useRef(phase);
+  phaseRef.current = phase;
   useEffect(() => {
     api.appVersion().then(setVersion, () => {});
   }, []);
@@ -67,7 +80,8 @@ export function useUpdates({ say }: { say: (m: string) => void }) {
   /** manual: from settings or the palette, so report "up to date" and ignore a skipped version */
   const check = useCallback(
     async (manual: boolean) => {
-      if (busy.current) return;
+      const now = phaseRef.current.kind;
+      if (busy.current || now === "downloading" || now === "installing") return;
       busy.current = true;
       if (manual) setPhase({ kind: "checking" });
       try {
@@ -97,21 +111,23 @@ export function useUpdates({ say }: { say: (m: string) => void }) {
   }, [check]);
 
   const install = useCallback(async () => {
-    if (phase.kind !== "available" && phase.kind !== "error") return;
+    if (phase.kind !== "available" && phase.kind !== "ready" && phase.kind !== "error") return;
     const info = phase.info;
     if (!info) return;
     setPhase({ kind: "downloading", info, downloaded: 0, total: null });
     const off = onUpdateProgress((p) =>
       setPhase((cur) => {
         if (cur.kind !== "downloading") return cur;
-        if (p.total != null && p.downloaded >= p.total) return { kind: "installing", info };
         return { ...cur, downloaded: p.downloaded, total: p.total ?? null };
       }),
     );
     try {
-      await api.updateInstall();
-      // The desktop app restarts on its own; this only shows in the browser preview
+      await api.updateDownload();
+      // Edits made and programs started while it downloaded count too, so ask only now
+      if (!(await confirmRef.current())) return setPhase({ kind: "ready", info });
       setPhase({ kind: "installing", info });
+      // The desktop app restarts on its own
+      await api.updateInstall();
     } catch (e) {
       const err = errOf(e);
       if (err.code === "REPO_BUSY") {
@@ -159,7 +175,7 @@ export function UpdateCard({ u }: { u: ReturnType<typeof useUpdates> }) {
     <div className="update-card" role="status" aria-live="polite">
       <div className="uc-head">
         <div className="uc-title">{info ? t("有新版本 {0}", info.version) : t("检查更新失败")}</div>
-        {(p.kind === "available" || p.kind === "error") && (
+        {(p.kind === "available" || p.kind === "ready" || p.kind === "error") && (
           <button type="button" className="ib sm" title={t("关闭")} aria-label={t("关闭")} onClick={u.dismiss}>
             ×
           </button>
@@ -184,7 +200,8 @@ export function UpdateCard({ u }: { u: ReturnType<typeof useUpdates> }) {
       )}
       {p.kind === "installing" && <div className="dim small">{t("正在安装，装好后自动重新启动…")}</div>}
       {p.kind === "error" && <div className="err small">{tr(p.message)}</div>}
-      {(p.kind === "available" || (p.kind === "error" && info)) && (
+      {p.kind === "ready" && <div className="dim small">{t("已经下载好，安装时会重新启动 Strand。")}</div>}
+      {(p.kind === "available" || p.kind === "ready" || (p.kind === "error" && info)) && (
         <div className="uc-btns">
           {p.kind === "available" && (
             <button type="button" className="btn sm" onClick={u.skip} title={t("不再自动提醒这个版本")}>
@@ -196,7 +213,7 @@ export function UpdateCard({ u }: { u: ReturnType<typeof useUpdates> }) {
             {t("以后再说")}
           </button>
           <button type="button" className="btn sm primary" onClick={u.install}>
-            {p.kind === "error" ? t("重试") : t("下载并安装")}
+            {p.kind === "error" ? t("重试") : p.kind === "ready" ? t("安装并重新启动") : t("下载并安装")}
           </button>
         </div>
       )}

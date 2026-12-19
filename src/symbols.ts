@@ -164,7 +164,10 @@ export function importCandidates(spec: string, fromPath: string): string[] {
       add(normalize(s));
       add(normalize(`src/${s}`));
       const alias = s.match(/^[@~]\/(.*)$/);
-      if (alias) (add(normalize(`src/${alias[1]}`)), add(normalize(alias[1])));
+      if (alias) {
+        add(normalize(`src/${alias[1]}`));
+        add(normalize(alias[1]));
+      }
     }
   }
   // Rust "mod foo" next to the declaring file: in lib.rs / main.rs / mod.rs the sibling, elsewhere a folder named after the file

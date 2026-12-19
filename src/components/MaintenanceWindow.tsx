@@ -26,7 +26,7 @@ export function MaintenanceWindow({ onClose, onToast }: { onClose: () => void; o
   useEffect(() => {
     void load();
     api.rerereGet().then(setRerere, () => setRerere(false));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+     
   }, []);
 
   const clean = async () => {

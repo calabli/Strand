@@ -113,10 +113,11 @@ export function FindBar({ f, host, onLine }: { f: FindState; host: RefObject<HTM
         value={f.text}
         onChange={(e) => f.setText(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === "Escape") close();
-          else if (e.key === "Enter") (e.preventDefault(), step(e.shiftKey ? -1 : 1));
-          else if (e.key === "ArrowDown") (e.preventDefault(), step(1));
-          else if (e.key === "ArrowUp") (e.preventDefault(), step(-1));
+          if (e.key === "Escape") return close();
+          const back = e.key === "ArrowUp" || (e.key === "Enter" && e.shiftKey);
+          if (!back && e.key !== "Enter" && e.key !== "ArrowDown") return;
+          e.preventDefault();
+          step(back ? -1 : 1);
         }}
       />
       <button type="button" className={"ib sm mono" + (f.caseSensitive ? " pressed" : "")} aria-pressed={f.caseSensitive} title={t("区分大小写")} aria-label={t("区分大小写")} onClick={() => f.setCase(!f.caseSensitive)}>

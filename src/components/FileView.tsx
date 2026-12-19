@@ -13,7 +13,7 @@
 // Git LFS files whose content hasn't been downloaded show a note with a download button.
 
 import { Crumbs } from "./Crumbs";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, errOf, wholeFile } from "../api/commands";
 import type { FileDiff, FileHistory, FileText } from "../api/types";
 import { DiffView, blameSide, type BSide } from "./DiffView";
@@ -82,17 +82,17 @@ export function FileView({ path, at, changed, onLocate, showHistory, reloadKey, 
   const [jump, setJumpState] = useState<{ line: number; rev: string | null; path?: string; anchor?: string; blame?: boolean } | null>(null);
   /** Revisions passed through with "blame the revision before this change", for "back" */
   const [trail, setTrail] = useState<(typeof jump)[]>([]);
-  const setJump = (j: typeof jump) => {
+  const setJump = useCallback((j: typeof jump) => {
     setTrail([]);
     setJumpState(j);
-  };
+  }, []);
   useEffect(() => {
     if (!at) return;
     setJump({ line: at.line, rev: at.rev, anchor: at.anchor });
     setView(null);
     setSel([WORK]);
     setMode("text");
-  }, [at]);
+  }, [at, setJump]);
   const list = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -108,6 +108,7 @@ export function FileView({ path, at, changed, onLocate, showHistory, reloadKey, 
     return () => {
       live = false;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- a new jump in the same file keeps its history
   }, [path]);
 
   const versions = useMemo(() => hist.data?.versions ?? [], [hist.data]);
@@ -199,6 +200,7 @@ export function FileView({ path, at, changed, onLocate, showHistory, reloadKey, 
   const plugins = usePlugins(path);
   const textReq = req?.kind === "text" ? req : null;
   const fileNow = textReq && text.key === reqKey && text.data && !text.data.missing && !text.data.lfs_missing ? text.data : null;
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- the names follow the language
   const choices = useMemo(() => (fileNow ? choicesFor(fileNow.path, fileNow, previewProviders, plugins) : []), [fileNow, plugins, lang]);
   const [view, setView] = useState<string | null>(null);
   const [pvMenu, setPvMenu] = useState<MenuState | null>(null);

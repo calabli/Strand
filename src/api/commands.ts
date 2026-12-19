@@ -168,7 +168,11 @@ export const api = {
   gitProxyEnable: (scope: ConfigScope, on: boolean): Promise<ConfigValue[]> => (inTauri ? call("git_proxy_enable", { scope, on }) : mock.gitProxyEnable(scope, on)),
   /** Check for a newer version; null when up to date. When manual is false, only one open window claims the startup prompt */
   updateCheck: (manual = true): Promise<UpdateInfo | null> => (inTauri ? call("update_check", { manual }) : mock.updateCheck()),
-  /** Download and install the update found by the last check, then restart (progress via onUpdateProgress) */
+  /** Download the update found by the last check (progress via onUpdateProgress); nothing to do when it already is */
+  updateDownload: (): Promise<void> => (inTauri ? call("update_download") : mock.updateDownload()),
+  /** Repositories open in other Strand windows that installing would close (Windows) */
+  updateClosesWindows: (): Promise<string[]> => (inTauri ? call("update_closes_windows") : Promise.resolve([])),
+  /** Install the downloaded update and restart */
   updateInstall: (): Promise<void> => (inTauri ? call("update_install") : mock.updateInstall()),
   /** The app's version */
   appVersion: (): Promise<string> => (inTauri ? import("@tauri-apps/api/app").then((m) => m.getVersion()) : Promise.resolve("0.1.0")),
@@ -257,6 +261,8 @@ export const api = {
   },
   /** Send typed text to a terminal */
   termWrite: (id: number, data: string): Promise<void> => (inTauri ? call("term_write", { id, data }) : mock.termWrite(id, data)),
+  /** The terminal has shown `size` bytes of output: the shell side pauses while too much is waiting */
+  termAck: (id: number, size: number): Promise<void> => (inTauri ? call("term_ack", { id, size }) : Promise.resolve()),
   termResize: (id: number, cols: number, rows: number): Promise<void> => (inTauri ? call("term_resize", { id, cols, rows }) : Promise.resolve()),
   /** Terminals whose shell is running a program (closing them would end it) */
   termBusy: (): Promise<{ id: number; name: string }[]> => (inTauri ? call("term_busy") : mock.termBusy()),

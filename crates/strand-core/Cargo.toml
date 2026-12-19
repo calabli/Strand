@@ -24,3 +24,5 @@ tempfile = "3"
 # Lines of code by language (code, comments, blank lines), counted in parallel
 tokei = { version = "15.0.0", default-features = false }
 rayon = "1"
+# Built-in terminal (ConPTY on Windows)
+portable-pty = "0.9"

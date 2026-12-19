@@ -53,6 +53,7 @@ export function CommandPalette({ commands, onPickCommit, onClose }: { commands: 
       ...cmds.map((c) => ({ key: "c:" + c.id, section: c.section, label: c.label, icon: c.icon, hint: c.hint, disabled: c.disabled, why: c.why, run: c.run })),
       ...commits.map((c) => ({ key: "h:" + c.id, section: t("提交"), prefix: shortId(c.id), label: c.title, detail: formatTime(c.time), run: () => onPickCommit(c.id) })),
     ];
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the labels follow the language
   }, [q, commands, commits, onPickCommit, lang]);
 
   return (
