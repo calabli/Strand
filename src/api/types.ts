@@ -501,6 +501,8 @@ export interface PullPreview {
 export interface PushPreview {
   branch: string;
   target: string;
+  /** The remote branch's latest commit as of the last fetch */
+  remote_head?: string;
   new_branch: boolean;
   commits: { id: string; title: string }[];
   behind: number;
@@ -528,7 +530,7 @@ export interface TaskProgress {
 // ---------- Conflict resolution (spec §8.10) ----------
 
 export type SessionKind = "merge" | "rebase" | "cherry_pick" | "revert" | "unstash";
-export type FileKind = "text" | "modify_delete" | "binary" | "lock" | "rename";
+export type FileKind = "text" | "modify_delete" | "binary" | "lock" | "link" | "rename";
 export type SideChange = "modified" | "deleted" | "added" | "renamed";
 
 /** The commit that introduced a change block (Block.origin in spec §8.10) */

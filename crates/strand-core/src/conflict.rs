@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, ErrorCode, Result};
 use crate::model::RepoMode;
-use crate::{git_cli, Session};
+use crate::{git_cli, lossless, Session};
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -53,6 +53,8 @@ pub enum FileKind {
     Binary,
     /// Lock file: whole file only, theirs recommended
     Lock,
+    /// A symbolic link on either side: whole file only
+    Link,
     /// Both sides renamed the same file to different names: you can only pick whose name (and content) to keep
     Rename,
 }
@@ -202,9 +204,19 @@ const LOCK_FILES: &[&str] = &[
 impl Session {
     /// The current conflict session; `None` when not merging, rebasing, cherry-picking or reverting.
     pub fn merge_session(&self) -> Result<Option<MergeSession>> {
-        self.merge_session_with(true)
+        let mut s = self.merge_session_with(true)?;
+        for f in s.iter_mut().flat_map(|s| &mut s.files) {
+            for seg in &mut f.segments {
+                match seg {
+                    Segment::Context { lines } => shown(lines),
+                    Segment::Change(c) => [Some(&mut c.base), c.mine.as_mut(), c.theirs.as_mut()].into_iter().flatten().for_each(|l| shown(l)),
+                }
+            }
+        }
+        Ok(s)
     }
 
+    /// The lines are still as [`lossless::decode`] gave them, so a result can be written back byte for byte
     fn merge_session_with(&self, with_origins: bool) -> Result<Option<MergeSession>> {
         let kind = match self.state()?.state {
             RepoMode::Normal => return Ok(None),
@@ -247,6 +259,7 @@ impl Session {
             let name = path.rsplit('/').next().unwrap_or(&path);
             let kind = match (&mine_b, &theirs_b) {
                 (None, _) | (_, None) => FileKind::ModifyDelete,
+                _ if [&m, &t].into_iter().flatten().any(|e| e.mode == 0o120000) => FileKind::Link,
                 (Some(a), Some(b)) if is_binary(a) || is_binary(b) => FileKind::Binary,
                 _ if LOCK_FILES.contains(&name) => FileKind::Lock,
                 _ => FileKind::Text,
@@ -315,15 +328,9 @@ impl Session {
         // git records the files that conflicted at the start in MERGE_MSG (under "# Conflicts:"): include those resolved on the command line before Strand opened
         if !key.starts_with("Unstash")
             && let Ok(git_dir) = self.git2().map(|r| r.path().to_path_buf())
-            && let Ok(msg) = std::fs::read_to_string(git_dir.join("MERGE_MSG"))
+            && let Ok(msg) = std::fs::read(git_dir.join("MERGE_MSG"))
         {
-            let listed: Vec<String> = msg
-                .lines()
-                .skip_while(|l| !l.starts_with("# Conflicts:"))
-                .skip(1)
-                .map_while(|l| l.strip_prefix("#\t").map(str::to_string))
-                .collect();
-            for p in listed {
+            for p in crate::message::conflicts_note(&msg).map(|n| n.files).unwrap_or_default() {
                 let known = rec.files.iter().any(|r| r.path == p || r.mine_path.as_deref() == Some(&p) || r.theirs_path.as_deref() == Some(&p));
                 if !known {
                     rec.files.push(RecordedFile { path: p, kind: FileKind::Text, mine_change: SideChange::Modified, theirs_change: SideChange::Modified, mine_path: None, theirs_path: None });
@@ -360,6 +367,7 @@ impl Session {
         }
         if let Ok(d) = self.strand_dir() {
             let _ = std::fs::remove_file(d.join("marks.json"));
+            let _ = std::fs::remove_file(d.join("fixup"));
         }
     }
 
@@ -434,6 +442,10 @@ impl Session {
         if file.kind != FileKind::Text {
             return Err(CoreError::new(ErrorCode::InvalidRange, "这个文件只能整个接受一边"));
         }
+        let not_utf8 = file.segments.iter().any(|s| match s {
+            Segment::Context { lines } => lines.iter().any(|l| lossless::has_kept(l)),
+            Segment::Change(c) => [Some(&c.base), c.mine.as_ref(), c.theirs.as_ref()].into_iter().flatten().flatten().any(|l| lossless::has_kept(l)),
+        });
         let mut out: Vec<String> = Vec::new();
         let mut unmarked = Vec::new();
         for seg in &file.segments {
@@ -442,7 +454,7 @@ impl Session {
                 Segment::Change(c) => {
                     let m = marks.get(&c.id).cloned().unwrap_or_default();
                     if let Some(custom) = m.custom {
-                        out.extend(custom);
+                        out.extend(original_lines(c, custom, not_utf8)?);
                         continue;
                     }
                     let mine_ok = c.mine.is_none() || m.mine != Mark::None;
@@ -466,8 +478,13 @@ impl Session {
         if !out.is_empty() && ends_with_newline(self.path(), path) {
             text.push('\n');
         }
-        std::fs::write(self.path().join(path), text).map_err(|e| CoreError::git("写入文件失败", e))?;
-        git_cli::run(self.path(), &["add", "--", path], None)?;
+        let full = crate::file_history::inside_worktree(self.path(), path)?;
+        if full.is_symlink() {
+            // Writing would go through the link into the file it points to
+            return Err(CoreError::new(ErrorCode::InvalidRange, "这个文件只能整个接受一边"));
+        }
+        std::fs::write(full, lossless::encode(&text)).map_err(|e| CoreError::git("写入文件失败", e))?;
+        git_cli::run(self.path(), &["add", "--", &git_cli::literal(path)], None)?;
         Ok(())
     }
 
@@ -487,10 +504,10 @@ impl Session {
             let (Some(keep), Some(other)) = (keep, other) else {
                 return Err(CoreError::new(ErrorCode::InvalidRange, "重命名冲突缺少新名字"));
             };
-            git_cli::run(self.path(), &["rm", "-q", "-f", "--ignore-unmatch", "--", other], None)?;
-            git_cli::run(self.path(), &["rm", "-q", "--cached", "--ignore-unmatch", "--", path], None)?;
+            git_cli::run(self.path(), &["rm", "-q", "-f", "--ignore-unmatch", "--", &git_cli::literal(other)], None)?;
+            git_cli::run(self.path(), &["rm", "-q", "--cached", "--ignore-unmatch", "--", &git_cli::literal(path)], None)?;
             let _ = std::fs::remove_file(self.path().join(path));
-            git_cli::run(self.path(), &["add", "--", keep], None)?;
+            git_cli::run(self.path(), &["add", "--", &git_cli::literal(keep)], None)?;
             return Ok(());
         }
         let deleted = match side {
@@ -498,7 +515,7 @@ impl Session {
             Side::Theirs => file.theirs_change == SideChange::Deleted,
         };
         if deleted {
-            git_cli::run(self.path(), &["rm", "--quiet", "--", path], None)?;
+            git_cli::run(self.path(), &["rm", "--quiet", "--", &git_cli::literal(path)], None)?;
             return Ok(());
         }
         // During a rebase "yours" is git's theirs
@@ -506,8 +523,8 @@ impl Session {
             (Side::Mine, false) | (Side::Theirs, true) => "--ours",
             _ => "--theirs",
         };
-        git_cli::run(self.path(), &["checkout", git_side, "--", path], None)?;
-        git_cli::run(self.path(), &["add", "--", path], None)?;
+        git_cli::run(self.path(), &["checkout", git_side, "--", &git_cli::literal(path)], None)?;
+        git_cli::run(self.path(), &["add", "--", &git_cli::literal(path)], None)?;
         Ok(())
     }
 
@@ -528,9 +545,9 @@ impl Session {
             .with_detail(serde_json::json!({ "files": open.iter().map(|f| &f.path).collect::<Vec<_>>() })));
         }
         // No conflict markers may remain in the result (spec §8.8)
-        if let Err(e) = git_cli::run(self.path(), &["diff", "--cached", "--check"], None) {
+        if let Err(e) = git_cli::run(self.path(), &["-c", "core.quotePath=false", "diff", "--cached", "--check"], None) {
             let out = e.detail.as_ref().and_then(|d| d.get("stdout")).and_then(|s| s.as_str()).unwrap_or("").to_string();
-            let hits: Vec<String> = out.lines().filter(|l| l.contains("conflict marker")).map(|l| l.split(": ").next().unwrap_or(l).to_string()).collect();
+            let hits = self.leftover_markers(&out, &session.files);
             if !hits.is_empty() {
                 return Err(CoreError::new(ErrorCode::ConflictMarkers, format!("结果里还有冲突标记：{}", hits.join("、")))
                     .with_detail(serde_json::json!({ "places": hits })));
@@ -554,7 +571,44 @@ impl Session {
             SessionKind::Revert => &["revert", "--continue"],
             SessionKind::Rebase => &["rebase", "--continue"],
         };
-        self.continue_or_next(args)
+        // Everything was resolved to what the branch already has: there is nothing to commit and git refuses to continue
+        if self.stopped_empty() {
+            return self.continue_or_next(&[args[0], "--skip"]);
+        }
+        let comment = self.comment_char_for_continue();
+        let mut full: Vec<&str> = comment.iter().flat_map(|c| ["-c", c.as_str()]).collect();
+        full.extend(args);
+        self.continue_or_next(&full)
+    }
+
+    /// Places where conflict markers were left, from the output of `git diff --check`. That also reports a plain line of
+    /// seven `=`, such as a heading's underline, so only files that had conflicts count, and only with a `<<<<<<<` or
+    /// `>>>>>>>` line among the reported ones.
+    fn leftover_markers(&self, check: &str, files: &[ConflictFile]) -> Vec<String> {
+        let mut by_file: std::collections::BTreeMap<&str, Vec<usize>> = Default::default();
+        for l in check.lines().filter(|l| l.ends_with(": leftover conflict marker")) {
+            if let Some((p, n)) = l.trim_end_matches(": leftover conflict marker").rsplit_once(':')
+                && let Ok(n) = n.parse()
+            {
+                by_file.entry(p).or_default().push(n);
+            }
+        }
+        // Git quotes names with special characters; those can't be matched to a file, so they always count
+        let had_conflict = |p: &str| {
+            p.starts_with('"') || files.iter().any(|f| [Some(&f.path), f.mine_path.as_ref(), f.theirs_path.as_ref()].into_iter().flatten().any(|x| x == p))
+        };
+        let mut out = Vec::new();
+        for (p, lines) in by_file.into_iter().filter(|(p, _)| had_conflict(p)) {
+            let text = git_cli::run(self.path(), &["show", &format!(":{p}")], None).ok();
+            let real = text.is_none_or(|t| {
+                let all: Vec<&str> = t.lines().collect();
+                lines.iter().any(|&n| all.get(n.wrapping_sub(1)).is_none_or(|l| l.starts_with("<<<<<<<") || l.starts_with(">>>>>>>")))
+            });
+            if real {
+                out.extend(lines.iter().map(|n| format!("{p}:{n}")));
+            }
+        }
+        out
     }
 
     /// Skip the current commit (rebase only).
@@ -566,7 +620,18 @@ impl Session {
     }
 
     fn continue_or_next(&self, args: &[&str]) -> Result<FinishResult> {
-        let r = git_cli::run(self.path(), args, None);
+        let mut r = git_cli::run(self.path(), args, None);
+        // A later pick or revert of the same run came out empty: git stops there without a conflict
+        while r.is_err() && self.stopped_empty() {
+            let cmd = if self.state()?.state == RepoMode::Reverting { "revert" } else { "cherry-pick" };
+            let at = || git_cli::run(self.path(), &["rev-parse", "-q", "--verify", if cmd == "revert" { "REVERT_HEAD" } else { "CHERRY_PICK_HEAD" }], None).ok();
+            let before = at();
+            r = git_cli::run(self.path(), &[cmd, "--skip"], None);
+            // Skipping itself failed: don't try forever
+            if r.is_err() && at() == before {
+                break;
+            }
+        }
         // Continuing the rebase may stop on conflicts again: git reports failure then, but that is the normal next step
         let next = self.merge_session()?;
         match (r, next) {
@@ -697,8 +762,36 @@ pub(crate) fn classify(path: &str, base: Option<&[u8]>, mine: Option<&[u8]>, the
     (kind, n as u32)
 }
 
+/// For the window: bytes that aren't UTF-8 show as replacement characters
+fn shown(lines: &mut [String]) {
+    for l in lines.iter_mut().filter(|l| lossless::has_kept(l)) {
+        *l = lossless::display(l).into_owned();
+    }
+}
+
+/// Hand-edited lines of a block. The window had bytes that aren't UTF-8 as replacement characters, so unchanged lines
+/// are taken from the original; an edited line with such characters can't be written back and is refused, and so is new
+/// non-ASCII text, which would mix two encodings in one file.
+fn original_lines(c: &Change, custom: Vec<String>, not_utf8: bool) -> Result<Vec<String>> {
+    if !not_utf8 {
+        return Ok(custom);
+    }
+    let all: Vec<&String> = [Some(&c.base), c.mine.as_ref(), c.theirs.as_ref()].into_iter().flatten().flatten().collect();
+    custom
+        .into_iter()
+        .map(|l| {
+            let mut same = all.iter().filter(|o| lossless::display(o) == l);
+            match same.next() {
+                Some(o) if same.all(|x| x == o) => Ok((*o).clone()),
+                None if l.is_ascii() => Ok(l),
+                _ => Err(CoreError::new(ErrorCode::InvalidRange, "这个文件不是 UTF-8 编码，手工改过的行里不能有中文等非英文字符；请直接接受或舍弃两边的内容")),
+            }
+        })
+        .collect()
+}
+
 fn lines_of(b: &[u8]) -> Vec<String> {
-    let s = String::from_utf8_lossy(b);
+    let s = lossless::decode(b);
     let s = s.strip_suffix('\n').unwrap_or(&s);
     if s.is_empty() && b.is_empty() {
         return Vec::new();

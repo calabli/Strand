@@ -5,7 +5,7 @@ use serde::Serialize;
 use crate::error::{CoreError, ErrorCode, Result};
 use crate::model::{Commit, FileChange, FileDiff, Selection};
 use crate::worktree::find_renames;
-use crate::{diff, git_cli, Session};
+use crate::{diff, git_cli, lossless, Session};
 
 /// Maximum commits listed per side
 pub const COMPARE_MAX: usize = 500;
@@ -114,14 +114,16 @@ impl Session {
             .collect()
     }
 
-    /// The full patch of a commit, in `git format-patch` format (spec §10.4)
+    /// The full patch of a commit, in `git format-patch` format (spec §10.4). Bytes that aren't UTF-8 are kept (see [`lossless`]).
     pub fn patch_commit(&self, id: &str) -> Result<String> {
         let repo = self.git2()?;
         let oid = self.resolve(&repo, id)?.to_string();
-        git_cli::run(self.path(), &["format-patch", "-1", "--stdout", "--binary", "--no-signature", &oid], None)
+        let args = ["format-patch", "-1", "--stdout", "--binary", "--no-signature", "--src-prefix=a/", "--dst-prefix=b/", &oid];
+        git_cli::run_raw(self.path(), &args, None, &[]).map(|b| lossless::decode(&b))
     }
 
-    /// The worktree changes of the checked files, in `git diff` format (whole files; line-level picks don't apply to patches)
+    /// The worktree changes of the checked files, in `git diff` format (whole files; line-level picks don't apply to patches).
+    /// Bytes that aren't UTF-8 are kept (see [`lossless`]).
     pub fn patch_worktree(&self, selection: &Selection) -> Result<String> {
         let mut paths: Vec<&str> = Vec::new();
         for f in &selection.files {
@@ -133,9 +135,7 @@ impl Session {
         if paths.is_empty() {
             return Err(CoreError::new(ErrorCode::NothingSelected, "至少勾选一个文件"));
         }
-        let mut args = vec!["diff", "HEAD", "--binary", "--no-color", "--no-ext-diff", "--"];
-        args.extend(paths);
-        let text = git_cli::run(self.path(), &args, None)?;
+        let text = lossless::decode(&self.changes_patch(&paths, false)?);
         if text.trim().is_empty() {
             return Err(CoreError::new(ErrorCode::NothingSelected, "选中的文件没有改动"));
         }

@@ -338,8 +338,9 @@ export const api = {
   remoteRename: (name: string, newName: string): Promise<Written<null>> =>
     inTauri ? call("remote_rename", { name, newName }) : mock.remoteEdit(() => mock.remoteRenameMock(name, newName)),
   remoteSetUrl: (name: string, url: string): Promise<Written<null>> => (inTauri ? call("remote_set_url", { name, url }) : mock.remoteEdit(() => mock.remoteSetUrlMock(name, url))),
-  remotePush: (taskId: string, force: boolean, tags: boolean, to: string | null = null, remote: string | null = null): Promise<Written<null>> =>
-    inTauri ? call("remote_push", { taskId, force, tags, to, remote }) : mock.slow(null),
+  /** expect: for a force push, the remote_head the user was shown ("" for none); refused when the remote has anything else */
+  remotePush: (taskId: string, force: boolean, tags: boolean, to: string | null = null, remote: string | null = null, expect: string | null = null): Promise<Written<null>> =>
+    inTauri ? call("remote_push", { taskId, opts: { force, tags, to, remote, expect } }) : mock.slow(null),
   // Worktrees (spec §6.6) and cloning
   worktreeAdd: (path: string, branch: string, newBranch: boolean, base: string | null): Promise<Written<null>> =>
     inTauri ? call("worktree_add", { path, branch, newBranch, base }) : mock.worktreeAdd(path, branch, newBranch),

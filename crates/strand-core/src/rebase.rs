@@ -177,7 +177,11 @@ impl Session {
         let todo = todo_lines(&steps, &self.git2()?.path().join("strand"))?;
         match self.run_todo(&base, &todo) {
             Ok(()) => Ok(()),
-            Err(e) if e.code == ErrorCode::Conflicts => Err(e),
+            Err(e) if e.code == ErrorCode::Conflicts => {
+                // Aborting goes back to the temporary commit; remember to undo that one too
+                std::fs::write(self.fixup_file()?, &tmp).map_err(|e| CoreError::git("保存并入状态失败", e))?;
+                Err(e)
+            }
             Err(e) => {
                 // The rebase failed before starting: undo the temporary commit and put the changes back in the worktree
                 if self.state()?.state == RepoMode::Normal {
@@ -186,6 +190,26 @@ impl Session {
                 Err(e)
             }
         }
+    }
+
+    /// The temporary commit of a fixup that stopped in conflicts
+    pub(crate) fn fixup_file(&self) -> Result<std::path::PathBuf> {
+        Ok(self.strand_dir()?.join("fixup"))
+    }
+
+    /// `git rebase --abort`; for a fixup, also undo its temporary commit so the changes are uncommitted again
+    pub(crate) fn rebase_abort(&self) -> Result<()> {
+        let file = self.fixup_file()?;
+        let tmp = std::fs::read_to_string(&file).ok();
+        git_cli::run(self.path(), &["rebase", "--abort"], None)?;
+        if let Some(tmp) = tmp {
+            let head = git_cli::run(self.path(), &["rev-parse", "HEAD"], None)?;
+            if head.trim() == tmp.trim() {
+                git_cli::run(self.path(), &["reset", "--quiet", "--soft", "HEAD~1"], None)?;
+            }
+            let _ = std::fs::remove_file(&file);
+        }
+        Ok(())
     }
 
     /// Replace the message of an earlier commit (spec §5.6): replay from it, keeping later commits as they are. Availability is checked by the caller first.
@@ -209,9 +233,13 @@ impl Session {
         // git runs the editor command with sh and appends the todo file path; on Windows, Git for Windows ships sh and cp too
         let path = file.to_string_lossy().replace('\\', "/").replace('\'', "'\\''");
         let editor = format!("cp '{path}'");
+        let comment = self.comment_char_for_todo(todo);
+        let mut args = vec!["-c", "rebase.abbreviateCommands=false"];
+        args.extend(comment.iter().flat_map(|c| ["-c", c.as_str()]));
+        args.extend(["rebase", "-i", "--autostash", "--keep-empty", base]);
         let r = git_cli::run_env(
             self.path(),
-            &["-c", "rebase.abbreviateCommands=false", "rebase", "-i", "--autostash", "--keep-empty", base],
+            &args,
             None,
             &[("GIT_SEQUENCE_EDITOR", &editor)],
         );

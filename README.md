@@ -175,7 +175,7 @@ cargo run --release -p strand-core --example perf -- /tmp/perf
 
 Division of work: the log is read with gix; worktree status, diffs and branch lists use git2; commits, branch writes and all network operations call system git, so hooks, config and behavior match the command line. The frontend doesn't infer Git state; everything is computed by the core and returned.
 
-Strand keeps its own data inside the repository's `.git/strand/`: the op log (`oplog.json`, with snapshot objects kept under `refs/strand/ops/`), shelf patches, changelists, favorites, conflict records and remote tag records.
+Strand keeps its own data inside the repository's `.git/strand/`: the op log (`oplog.json`, with snapshot objects kept under `refs/strand/ops/`, or `refs/strand/wt/` for linked worktrees), shelf patches, changelists, favorites, conflict records and remote tag records.
 
 To add a backend command: implement and test it in `strand-core`, add a thin wrapper in `src-tauri/src/lib.rs` and register it, then add the types and function in `src/api/types.ts` and `src/api/commands.ts`. Data model changes go into both `model.rs` and `types.ts`.
 

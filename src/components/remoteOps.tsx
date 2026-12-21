@@ -298,7 +298,7 @@ export function useRemoteOps({ repo, done, failed, say, locate }: Deps) {
       setPush(null);
       return runTask(
         "push",
-        (t) => api.remotePush(t, force, tags, p?.to ?? null, p?.new_branch ? p.remote : null),
+        (t) => api.remotePush(t, force, tags, p?.to ?? null, p?.new_branch ? p.remote : null, force ? (p?.remote_head ?? "") : null),
         (): NoteSpec => {
           const n = p?.commits.length ?? 0;
           const target = p?.target ?? t("远程");
@@ -454,7 +454,7 @@ export function PushDialog({ p, onPush, onClose, onRemote }: { p: PushPreview; o
         </>
         )}
         {warn && <p className="warnbox">{warn}</p>}
-        {force && <p className="dim small">{t("强制推送使用 --force-with-lease：如果远程在你上次抓取之后又被别人更新，推送仍会被拒绝。")}</p>}
+        {force && <p className="dim small">{t("强制推送使用 --force-with-lease：如果远程在打开这个对话框之后又被别人更新，推送会被拒绝。")}</p>}
         <div className="modal-btns">
           <button type="button" className="btn" onClick={onClose}>
             {t("取消")}

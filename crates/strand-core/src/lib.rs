@@ -33,6 +33,8 @@ pub mod hooks;
 pub mod sparse;
 pub mod preview;
 pub mod log_filter;
+pub mod lossless;
+mod message;
 pub mod model;
 pub mod oplog;
 pub mod patch;

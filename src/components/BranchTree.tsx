@@ -36,7 +36,7 @@ export function branchActions(b: Branch, ops: BranchOps, fav: boolean, toggleFav
       why: b.is_current ? t("这就是当前分支") : busy ?? b.rebase_block ?? t("现在不在任何分支上"),
     },
     { label: t("和当前分支比较"), icon: I.compare, run: () => ops.compareWith?.(b.name), disabled: b.is_current || !ops.compareWith, why: t("这就是当前分支") },
-    { label: t("从这里新建分支…"), icon: I.branch, run: () => ops.create({ rev: b.name, label: b.name }) },
+    { label: t("从这里新建分支…"), icon: I.branch, run: () => ops.create({ rev: `refs/heads/${b.name}`, label: b.name }) },
     b.worktree
       ? { label: t("打开它所在的工作目录"), icon: I.folder, run: () => ops.worktree?.open(b.worktree!), disabled: !ops.worktree }
       : { label: t("在新工作目录中检出…"), icon: I.folder, run: () => ops.worktree?.add(b.name), disabled: b.is_current || !ops.worktree, why: t("这就是当前分支") },
@@ -218,7 +218,7 @@ export function BranchTree({ refs, ops, favs, toggleFav, merging, picked, onPick
                         disabled: merging || !ops.current || !!r.rebase_block,
                         why: merging ? t("合并还没完成") : !ops.current ? t("现在不在任何分支上") : r.rebase_block,
                       },
-                      { label: t("从这里新建分支…"), run: () => ops.create({ rev: r.name, label: r.name }) },
+                      { label: t("从这里新建分支…"), run: () => ops.create({ rev: `refs/remotes/${r.name}`, label: r.name }) },
                       ...(ops.remote
                         ? [
                             "-" as const,
@@ -228,7 +228,7 @@ export function BranchTree({ refs, ops, favs, toggleFav, merging, picked, onPick
                     ];
   const tagMenu = (tg: NonNullable<typeof refs>["tags"][number]): MenuEntry[] => [
                   { label: t("检出这个标签"), icon: I.checkout, run: () => ops.checkoutRev(tg.name), disabled: merging, why: t("合并还没完成") },
-                  { label: t("从这里新建分支…"), icon: I.branch, run: () => ops.create({ rev: tg.name, label: tg.name }) },
+                  { label: t("从这里新建分支…"), icon: I.branch, run: () => ops.create({ rev: `refs/tags/${tg.name}`, label: tg.name }) },
                   ...(onPushTag ? [{ label: t("推送标签"), icon: I.push, run: () => onPushTag(tg.name) }] : []),
                   "-",
                   { label: t("删除标签…"), icon: I.drop, run: () => ops.deleteTag(tg.name, !tg.unpushed), danger: true },

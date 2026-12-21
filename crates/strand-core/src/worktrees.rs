@@ -87,7 +87,11 @@ impl Session {
             if branch.trim().is_empty() || git_cli::run(self.path(), &["check-ref-format", "--branch", branch], None).is_err() {
                 return Err(CoreError::new(ErrorCode::InvalidName, format!("“{branch}”不能作为分支名")));
             }
-            let mut args = vec!["worktree", "add", "-b", branch, ps.as_str()];
+            let mut args = vec!["worktree", "add", "-b", branch];
+            if base.is_some_and(|b| self.starts_from_other_remote_branch(b, branch)) {
+                args.push("--no-track");
+            }
+            args.push(ps.as_str());
             if let Some(b) = base.filter(|b| !b.is_empty()) {
                 args.push(b);
             }
@@ -115,6 +119,7 @@ impl Session {
         }
         if !Path::new(&w.path).exists() {
             git_cli::run(self.path(), &["worktree", "prune"], None)?;
+            crate::oplog::drop_removed_worktree_refs(&self.git2()?);
             return Ok(());
         }
         if !force {
@@ -131,7 +136,9 @@ impl Session {
             args.extend(["--force", "--force"]);
         }
         args.push(&w.path);
-        git_cli::run(self.path(), &args, None).map(|_| ())
+        git_cli::run(self.path(), &args, None)?;
+        crate::oplog::drop_removed_worktree_refs(&self.git2()?);
+        Ok(())
     }
 }
 

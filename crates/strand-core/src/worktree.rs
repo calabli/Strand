@@ -83,9 +83,7 @@ impl Session {
         if let Some(a) = &author_arg {
             args.push(a);
         }
-        args.push("--");
-        args.extend(paths);
-        git_cli::run(self.path(), &args, Some(message)).map_err(|e| crate::hooks::explain_commit_error(self.path(), e))?;
+        self.commit_paths(&args, &paths, Some(message)).map_err(|e| crate::hooks::explain_commit_error(self.path(), e))?;
         let id = git_cli::run(self.path(), &["rev-parse", "HEAD"], None)?;
         Ok(id.trim().to_string())
     }
@@ -132,20 +130,72 @@ impl Session {
         if let Some(a) = &author_arg {
             args.push(a);
         }
-        args.push("--");
+        let mut paths: Vec<&str> = Vec::new();
         for f in &selection.files {
-            args.push(&f.path);
+            paths.push(&f.path);
             if let Some(old) = &f.old_path {
-                args.push(old);
+                paths.push(old);
             }
         }
-        git_cli::run(self.path(), &args, msg).map_err(|e| crate::hooks::explain_commit_error(self.path(), e))?;
+        self.commit_paths(&args, &paths, msg).map_err(|e| crate::hooks::explain_commit_error(self.path(), e))?;
         let id = git_cli::run(self.path(), &["rev-parse", "HEAD"], None)?;
         Ok(id.trim().to_string())
     }
 }
 
+/// A file name for scratch files in `.git/strand`, not used by another window or thread
+pub(crate) fn scratch_name(what: &str) -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!("{what}-{}-{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
 impl Session {
+    /// `git commit` limited to these paths. They go through a file, as the message is on stdin.
+    fn commit_paths(&self, args: &[&str], paths: &[&str], message: Option<&str>) -> Result<String> {
+        if paths.is_empty() {
+            return git_cli::run(self.path(), args, message);
+        }
+        let dir = self.strand_dir()?;
+        let file = dir.join(scratch_name("commit-paths"));
+        std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&file, git_cli::pathspec_file(paths))).map_err(|e| CoreError::git("准备提交失败", e))?;
+        let from = format!("--pathspec-from-file={}", file.display());
+        let mut a = args.to_vec();
+        a.extend([from.as_str(), "--pathspec-file-nul"]);
+        let r = git_cli::run(self.path(), &a, message);
+        let _ = std::fs::remove_file(&file);
+        r
+    }
+
+    /// The worktree's changes to these paths relative to HEAD, as a patch `git apply` can read back exactly: built the same
+    /// way whatever the user's diff settings are, and as bytes, since files may not be UTF-8. The paths are staged in a
+    /// scratch index (the real one is untouched), so any number of them works. Paths git doesn't track are left out
+    /// unless `untracked`.
+    pub(crate) fn changes_patch(&self, paths: &[&str], untracked: bool) -> Result<Vec<u8>> {
+        let repo = self.git2()?;
+        let head = head_tree(&repo);
+        let in_head = |p: &str| head.as_ref().is_some_and(|t| t.get_path(std::path::Path::new(p)).is_ok());
+        let index = repo.index().map_err(|e| CoreError::git("读取索引失败", e))?;
+        let known = |p: &str| untracked || index.get_path(std::path::Path::new(p), 0).is_some();
+        // A path that is neither in HEAD nor on disk has nothing to add, and git would refuse it
+        let paths: Vec<&str> = paths.iter().copied().filter(|p| in_head(p) || known(p) && self.path().join(p).symlink_metadata().is_ok()).collect();
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dir = self.strand_dir()?;
+        std::fs::create_dir_all(&dir).map_err(|e| CoreError::git("生成补丁失败", e))?;
+        let tmp = dir.join(scratch_name("patch-index"));
+        let tmp_str = tmp.to_string_lossy().into_owned();
+        let env = [("GIT_INDEX_FILE", tmp_str.as_str())];
+        let r = git_cli::run_env(self.path(), &["read-tree", "HEAD"], None, &env)
+            .and_then(|_| git_cli::run_paths(self.path(), &["-c", "core.safecrlf=false", "add", "-A", "-f"], &paths, &env))
+            .and_then(|_| {
+                let args = ["diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/", "HEAD"];
+                git_cli::run_raw(self.path(), &args, None, &env)
+            });
+        let _ = std::fs::remove_file(&tmp);
+        r
+    }
+
     /// Some files commit only part of their lines: build the content to commit from HEAD in a temporary index and commit that;
     /// the real index and worktree are untouched (only the committed paths are synced to the new HEAD in the index), and unchecked lines stay in the worktree.
     /// `amend` true amends the last commit; an empty `message` keeps the original (amend only).
@@ -153,8 +203,7 @@ impl Session {
         let repo = self.git2()?;
         let dir = repo.path().join("strand");
         std::fs::create_dir_all(&dir).map_err(|e| CoreError::git("准备提交失败", e))?;
-        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let tmp = dir.join(format!("commit-index-{}-{}", std::process::id(), TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let tmp = dir.join(scratch_name("commit-index"));
         let _ = std::fs::remove_file(&tmp);
         let r = self.build_partial_index(&repo, &tmp, selection).and_then(|paths| {
             let idx = tmp.to_string_lossy().to_string();
@@ -175,9 +224,8 @@ impl Session {
             }
             git_cli::run_env(self.path(), &args, message, &[("GIT_INDEX_FILE", idx.as_str())]).map_err(|e| crate::hooks::explain_commit_error(self.path(), e))?;
             // In the real index, align committed paths with the new HEAD; remaining changes of partially committed files stay in the worktree
-            let mut reset = vec!["reset", "--quiet", "--"];
-            reset.extend(paths.iter().map(String::as_str));
-            let _ = git_cli::run(self.path(), &reset, None);
+            let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+            let _ = git_cli::run_paths(self.path(), &["reset", "--quiet"], &paths, &[]);
             let id = git_cli::run(self.path(), &["rev-parse", "HEAD"], None)?;
             Ok(id.trim().to_string())
         });
@@ -207,9 +255,8 @@ impl Session {
             // (Git LFS stores a pointer, other clean filters rewrite content), so a big LFS file would be committed as is
             idx.write().map_err(err)?;
             let tmp_str = tmp.to_string_lossy().into_owned();
-            let mut args = vec!["add", "-A", "--"];
-            args.extend(whole.iter().map(String::as_str));
-            git_cli::run_env(self.path(), &args, None, &[("GIT_INDEX_FILE", tmp_str.as_str())])?;
+            let list: Vec<&str> = whole.iter().map(String::as_str).collect();
+            git_cli::run_paths(self.path(), &["add", "-A"], &list, &[("GIT_INDEX_FILE", tmp_str.as_str())])?;
             idx.read(true).map_err(err)?;
             paths.extend(whole);
         }
@@ -337,9 +384,8 @@ impl Session {
         if paths.is_empty() {
             return Err(CoreError::new(ErrorCode::NothingSelected, "至少勾选一个文件"));
         }
-        let mut args = vec!["restore", "--source=HEAD", "--staged", "--worktree", "--"];
-        args.extend(paths.iter().map(String::as_str));
-        git_cli::run(self.path(), &args, None).map(|_| ())
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        git_cli::run_paths(self.path(), &["restore", "--source=HEAD", "--staged", "--worktree"], &paths, &[]).map(|_| ())
     }
 
     /// Resolve a literal file or folder to the currently untracked paths Git can add.

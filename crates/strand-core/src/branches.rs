@@ -123,6 +123,9 @@ impl Session {
             self.require_normal()?;
         }
         let mut args = vec![if checkout { "switch" } else { "branch" }];
+        if at.is_some_and(|at| self.starts_from_other_remote_branch(at, name)) {
+            args.push("--no-track");
+        }
         if checkout {
             args.push("--create");
         }
@@ -131,6 +134,25 @@ impl Session {
             args.push(at);
         }
         self.git(&args)
+    }
+
+    /// Whether `at` is a remote branch with another name than the new branch `name`. Git would make it the upstream, and
+    /// pushes go to the upstream: work on a feature branch started from origin/main would land on main.
+    pub(crate) fn starts_from_other_remote_branch(&self, at: &str, name: &str) -> bool {
+        let full = self.full_ref(at);
+        let Some(short) = full.strip_prefix("refs/remotes/") else { return false };
+        crate::remote::split_remote_branch(self.path(), short).map_or(true, |(_, branch)| branch != name)
+    }
+
+    /// The full ref name of a local or remote branch given by its short name; anything else is returned as it is.
+    /// For a short name git itself prefers a tag over a branch.
+    pub(crate) fn full_ref(&self, name: &str) -> String {
+        let repo = self.git2().ok();
+        ["refs/heads/", "refs/remotes/"]
+            .iter()
+            .map(|p| format!("{p}{name}"))
+            .find(|full| repo.as_ref().is_some_and(|r| r.find_reference(full).is_ok()))
+            .unwrap_or_else(|| name.to_string())
     }
 
     /// Switch branches. Returns `WORKTREE_CONFLICT` when worktree changes would be overwritten, with the conflicting files in `detail.files`;
@@ -243,7 +265,7 @@ impl Session {
     pub fn merged_branches(&self, into: &str) -> Result<Vec<MergedBranch>> {
         let repo = self.git2()?;
         let target = repo
-            .revparse_single(into)
+            .revparse_single(&self.full_ref(into))
             .and_then(|o| o.peel_to_commit())
             .map_err(|_| CoreError::new(ErrorCode::NotFound, format!("找不到 {into}")))?
             .id();
@@ -313,8 +335,9 @@ impl Session {
     /// Default squash-merge message: "Squash merge X", with the titles of the commits being merged in the body (at most 50).
     /// With `into` empty it is computed against the current branch; when drag-merging into another branch, against that branch.
     pub fn squash_message(&self, source: &str, into: Option<&str>) -> Result<String> {
-        let base = into.unwrap_or("HEAD");
-        let titles = git_cli::run(self.path(), &["log", "--no-merges", "--format=* %s", "-n", "50", &format!("{base}..{source}")], None).unwrap_or_default();
+        let base = into.map_or("HEAD".to_string(), |b| self.full_ref(b));
+        let from = self.full_ref(source);
+        let titles = git_cli::run(self.path(), &["log", "--no-merges", "--format=* %s", "-n", "50", &format!("{base}..{from}")], None).unwrap_or_default();
         Ok(format!("压缩合并 {source}\n\n{}", titles.trim_end()).trim_end().to_string())
     }
 
@@ -322,8 +345,9 @@ impl Session {
     pub fn branch_merge_with(&self, source: &str, mode: MergeMode, message: Option<&str>) -> Result<MergeResult> {
         self.require_normal()?;
         let repo = self.git2()?;
+        let rev = self.full_ref(source);
         let src = repo
-            .revparse_single(source)
+            .revparse_single(&rev)
             .and_then(|o| o.peel_to_commit())
             .map_err(|_| CoreError::new(ErrorCode::NotFound, format!("找不到 {source}")))?
             .id();
@@ -333,7 +357,7 @@ impl Session {
                 return Ok(MergeResult::UpToDate);
             }
             if mode == MergeMode::Auto && repo.graph_descendant_of(src, h).unwrap_or(false) {
-                self.git(&["merge", "--ff-only", source]).map_err(|e| worktree_conflict(e, source))?;
+                self.git(&["merge", "--ff-only", &rev]).map_err(|e| worktree_conflict(e, source))?;
                 return Ok(MergeResult::FastForward);
             }
         }
@@ -351,9 +375,9 @@ impl Session {
             std::fs::write(self.squash_file()?, marker.to_string()).map_err(|e| CoreError::git("保存合并说明失败", e))?;
         }
         let args: &[&str] = match mode {
-            MergeMode::Auto => &["merge", "--no-edit", source],
-            MergeMode::NoFf => &["merge", "--no-ff", "--no-edit", source],
-            MergeMode::Squash => &["merge", "--no-ff", "--no-commit", source],
+            MergeMode::Auto => &["merge", "--no-edit", &rev],
+            MergeMode::NoFf => &["merge", "--no-ff", "--no-edit", &rev],
+            MergeMode::Squash => &["merge", "--no-ff", "--no-commit", &rev],
         };
         match self.git(args) {
             Ok(()) if squash => self.squash_commit().map(|made| if made { MergeResult::Squashed } else { MergeResult::UpToDate }),
@@ -450,17 +474,18 @@ impl Session {
     pub fn branch_rebase_plan(&self, onto: &str) -> Result<RebasePlan> {
         let st = self.state()?;
         let branch = st.head.branch.clone().ok_or_else(|| CoreError::new(ErrorCode::InvalidRange, "现在不在任何分支上，先切换到一个分支再变基"))?;
-        git_cli::run(self.path(), &["rev-parse", "--verify", "--quiet", &format!("{onto}^{{commit}}")], None)
+        let rev = self.full_ref(onto);
+        git_cli::run(self.path(), &["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")], None)
             .map_err(|_| CoreError::new(ErrorCode::NotFound, format!("找不到 {onto}")))?;
         let count = |args: &[&str]| -> Result<u32> {
             let mut a = vec!["rev-list", "--count"];
             a.extend_from_slice(args);
             Ok(git_cli::run(self.path(), &a, None)?.trim().parse().unwrap_or(0))
         };
-        let range = format!("{onto}..HEAD");
+        let range = format!("{rev}..HEAD");
         let own = count(&[&range])?;
         let unpushed = count(&[&range, "--not", "--remotes"])?;
-        let incoming = count(&[&format!("HEAD..{onto}")])?;
+        let incoming = count(&[&format!("HEAD..{rev}")])?;
         let has_merge = count(&["--min-parents=2", &range])? > 0;
         Ok(RebasePlan { branch, onto: onto.to_string(), own, pushed: own.saturating_sub(unpushed), incoming, has_merge })
     }
@@ -476,14 +501,15 @@ impl Session {
         if plan.has_merge {
             return Err(CoreError::new(ErrorCode::InvalidRange, format!("{} 独有的提交里有合并提交，不能变基；可以改用合并", plan.branch)));
         }
+        let rev = self.full_ref(onto);
         if plan.incoming == 0 {
             return Ok(RebaseOutcome::UpToDate);
         }
         if plan.own == 0 {
-            self.git(&["merge", "--ff-only", onto]).map_err(|e| worktree_conflict(e, onto))?;
+            self.git(&["merge", "--ff-only", &rev]).map_err(|e| worktree_conflict(e, onto))?;
             return Ok(RebaseOutcome::FastForward);
         }
-        match self.git(&["rebase", "--autostash", onto]) {
+        match self.git(&["rebase", "--autostash", &rev]) {
             Ok(()) => Ok(RebaseOutcome::Rebased),
             Err(e) => {
                 if self.state()?.state == RepoMode::Rebasing {
@@ -499,14 +525,20 @@ impl Session {
 
     /// Abandon the merge, rebase, cherry-pick or revert in progress and go back to before it. Changes auto-stashed by a pull are restored too.
     pub fn merge_abort(&self) -> Result<()> {
+        let state = self.state()?.state;
+        // Reads the record of a stopped fixup, so it comes before clearing
+        if state == RepoMode::Rebasing {
+            self.rebase_abort()?;
+            self.clear_conflict_record();
+            return Ok(());
+        }
         self.clear_conflict_record();
-        match self.state()?.state {
-            RepoMode::Normal => Ok(()),
+        match state {
+            RepoMode::Normal | RepoMode::Rebasing => Ok(()),
             RepoMode::Merging => {
                 let _ = std::fs::remove_file(self.squash_file()?);
                 self.git(&["merge", "--abort"])
             }
-            RepoMode::Rebasing => self.git(&["rebase", "--abort"]),
             RepoMode::CherryPicking => self.git(&["cherry-pick", "--abort"]),
             RepoMode::Reverting => self.git(&["revert", "--abort"]),
             RepoMode::Unstashing => self.unstash_abort(),

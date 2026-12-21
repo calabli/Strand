@@ -64,6 +64,30 @@ pub fn run_env(dir: &std::path::Path, args: &[&str], stdin: Option<&str>, envs: 
 
 /// Same as [`run_env`], accepting raw bytes on stdin (e.g. for `git hash-object --stdin`).
 pub(crate) fn run_bytes(dir: &std::path::Path, args: &[&str], stdin: Option<&[u8]>, envs: &[(&str, &str)]) -> crate::Result<String> {
+    run_raw(dir, args, stdin, envs).map(|b| String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
+/// A path as a pathspec that matches only that path: `[`, `*`, `?` and a leading `:` mean nothing special.
+/// (Not the `--literal-pathspecs` option: git passes that on to hooks, whose own patterns would stop working.)
+pub(crate) fn literal(path: &str) -> String {
+    format!(":(literal){path}")
+}
+
+/// Paths as the content of a `--pathspec-from-file` file with `--pathspec-file-nul`, each matching only itself
+pub(crate) fn pathspec_file(paths: &[&str]) -> String {
+    paths.iter().map(|p| literal(p) + "\0").collect()
+}
+
+/// Run a command on these paths and nothing else, handing them over on stdin: a command line holds only about
+/// 32,000 characters on Windows. For commands that know `--pathspec-from-file` (add, commit, reset, restore, rm…).
+pub(crate) fn run_paths(dir: &std::path::Path, args: &[&str], paths: &[&str], envs: &[(&str, &str)]) -> crate::Result<String> {
+    let mut a = args.to_vec();
+    a.extend(["--pathspec-from-file=-", "--pathspec-file-nul"]);
+    run_env(dir, &a, Some(&pathspec_file(paths)), envs)
+}
+
+/// Same as [`run_bytes`], returning stdout as it is: patches and file content may not be UTF-8
+pub(crate) fn run_raw(dir: &std::path::Path, args: &[&str], stdin: Option<&[u8]>, envs: &[(&str, &str)]) -> crate::Result<Vec<u8>> {
     use std::io::Write;
     use std::process::Stdio;
 
@@ -85,8 +109,11 @@ pub(crate) fn run_bytes(dir: &std::path::Path, args: &[&str], stdin: Option<&[u8
     hide_console(&mut cmd);
     let timer = crate::console::Timer::start();
     let mut child = cmd.spawn().map_err(|e| {
-        crate::CoreError::new(crate::ErrorCode::GitMissing, "没有找到 Git，请先安装")
-            .with_detail(serde_json::json!({ "source": e.to_string() }))
+        if e.kind() == std::io::ErrorKind::NotFound && dir.is_dir() {
+            crate::CoreError::new(crate::ErrorCode::GitMissing, "没有找到 Git，请先安装").with_detail(serde_json::json!({ "source": e.to_string() }))
+        } else {
+            crate::CoreError::git("启动 Git 失败", e)
+        }
     })?;
     // Write stdin on a scoped thread concurrently with draining stdout/stderr so large inputs never deadlock on small OS pipe buffers.
     let child_stdin = child.stdin.take();
@@ -103,7 +130,7 @@ pub(crate) fn run_bytes(dir: &std::path::Path, args: &[&str], stdin: Option<&[u8
         (wr, out)
     });
     let out = out_res.map_err(|e| crate::CoreError::git("等待 git 结束失败", e))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr_raw = String::from_utf8_lossy(&out.stderr);
     timer.done(args, &stdout, &stderr_raw, out.status.success());
     if out.status.success() {
@@ -112,7 +139,7 @@ pub(crate) fn run_bytes(dir: &std::path::Path, args: &[&str], stdin: Option<&[u8
         {
             return Err(crate::CoreError::git("向 git 传递输入失败", e));
         }
-        Ok(stdout)
+        Ok(out.stdout)
     } else {
         let stderr = crate::console::mask(stderr_raw.trim());
         let stdout = crate::console::mask(&stdout);

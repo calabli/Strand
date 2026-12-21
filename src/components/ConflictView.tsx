@@ -384,6 +384,7 @@ export function ConflictView({ session, repo, onDone, onChanged, onLater, onAbor
                 )}
               </span>
               {f.kind === "lock" && <span className="cf-note dim">{t("锁文件：建议用对方的，完成合并后重新生成")}</span>}
+              {f.kind === "link" && <span className="cf-note dim">{t("符号链接，只能整个选一边")}</span>}
               {f.kind === "binary" && !isImage(f.path) && <span className="cf-note dim">{t("二进制文件，只能整个选一边")}</span>}
               {f.kind === "binary" && isImage(f.path) && !preview.has(f.path) && <span className="cf-note dim">{t("图片只能整个选一边，点 ◧ 先看看两边")}</span>}
               {f.kind === "binary" && isImage(f.path) && preview.has(f.path) && (

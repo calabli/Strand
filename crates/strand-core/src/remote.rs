@@ -133,6 +133,9 @@ pub struct PushPreview {
     pub branch: String,
     /// Push target, e.g. `origin/main`; when there's no upstream yet, the remote branch about to be created
     pub target: String,
+    /// The latest commit of that remote branch as of the last fetch; none when it isn't known to exist
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_head: Option<String>,
     /// The remote doesn't have this branch yet; pushing creates it and sets it as upstream
     pub new_branch: bool,
     /// Commits to push, newest first
@@ -168,6 +171,10 @@ pub struct PushOptions {
     /// Which remote to push to when there's no upstream yet; empty uses the default (origin, or the first one without origin)
     #[serde(default)]
     pub remote: Option<String>,
+    /// For a force push: the commit the user saw as the remote branch's latest ([`PushPreview::remote_head`]).
+    /// The push is refused when the remote has anything else, even if a background fetch has already brought it in.
+    #[serde(default)]
+    pub expect: Option<String>,
 }
 
 /// Fetch all remotes (just the one if there's only one).
@@ -527,7 +534,9 @@ fn push_preview_all(dir: &Path, want: Option<&str>) -> Result<PushPreview> {
         Some(v) => (v, false),
         None => (Vec::new(), true),
     };
-    Ok(PushPreview { branch, target, new_branch, commits, behind, needs_force, remote, remotes: all, to: None, left: 0, unpushed_tags, tags_unknown })
+    let tracking = if new_branch { format!("refs/remotes/{target}") } else { "@{upstream}".to_string() };
+    let remote_head = git_cli::run(dir, &["rev-parse", "--verify", "--quiet", &tracking], None).ok().map(|s| s.trim().to_string());
+    Ok(PushPreview { branch, target, remote_head, new_branch, commits, behind, needs_force, remote, remotes: all, to: None, left: 0, unpushed_tags, tags_unknown })
 }
 
 /// Push the current branch. Force pushes always use `--force-with-lease` (spec §7.3).
@@ -544,8 +553,12 @@ pub fn push(dir: &Path, opts: &PushOptions, cancel: &Cancel, progress: &dyn Fn(P
     }
     let refspec = format!("HEAD:refs/heads/{}", p.target.strip_prefix(&format!("{}/", p.remote)).unwrap_or(&p.branch));
     let mut args = vec!["push", "--progress", "--porcelain"];
+    // Without a commit, `--force-with-lease` compares with the last fetch, which may be newer than what the user saw.
+    // An empty one means the remote must not have the branch.
+    let branch = refspec.trim_start_matches("HEAD:");
+    let lease = format!("--force-with-lease={branch}:{}", opts.expect.as_deref().or(p.remote_head.as_deref()).unwrap_or_default());
     if opts.force {
-        args.push("--force-with-lease");
+        args.push(&lease);
     }
     if p.new_branch {
         args.push("--set-upstream");
@@ -581,7 +594,7 @@ pub fn remote_branch_delete(dir: &Path, name: &str, cancel: &Cancel, progress: &
 }
 
 /// Split `origin/feature/x` into its remote and branch, matching the longest configured remote name
-fn split_remote_branch(dir: &Path, name: &str) -> Result<(String, String)> {
+pub(crate) fn split_remote_branch(dir: &Path, name: &str) -> Result<(String, String)> {
     let mut rs = remotes(dir);
     rs.sort_by_key(|r| std::cmp::Reverse(r.len()));
     rs.into_iter()
@@ -711,7 +724,7 @@ fn rejected(reason: &str) -> CoreError {
     let msg = match reason {
         "behind" => "远程有你本地没有的提交，先拉取再推送",
         "needs_force" => "这些提交改写了已经推送过的历史，需要勾选强制推送",
-        "lease_stale" => "远程在你上次抓取之后又被更新了，先抓取再决定是否强制推送",
+        "lease_stale" => "远程又有了你没看到的更新，先抓取看看，再决定是否强制推送",
         "tag_exists" => "远程已经有同名的标签，而且指向别的提交",
         _ => "远程拒绝了这次推送（分支可能受保护）",
     };

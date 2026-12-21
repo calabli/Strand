@@ -58,7 +58,7 @@ impl Session {
         let dir = self.strand_dir()?;
         std::fs::create_dir_all(&dir).map_err(|e| CoreError::git("保存补丁失败", e))?;
         let f = dir.join(format!("apply-{}-{}.patch", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-        std::fs::write(&f, text).map_err(|e| CoreError::git("保存补丁失败", e))?;
+        std::fs::write(&f, crate::lossless::encode(text)).map_err(|e| CoreError::git("保存补丁失败", e))?;
         Ok(f.to_string_lossy().to_string())
     }
 
@@ -111,11 +111,12 @@ impl Session {
                     }
                 };
             }
+            let before = self.before_restore()?;
             match git_cli::run(self.path(), &["apply", "--3way", "--binary", &f], None) {
                 Ok(_) => Ok(0),
                 Err(err) => {
                     if self.index_has_conflicts() {
-                        self.set_unstash(&Unstash { source: UnstashSource::Patch, id: String::new(), label: "补丁".into(), drop: false, remainder: None })?;
+                        self.stopped_restore(Unstash { source: UnstashSource::Patch, id: String::new(), label: "补丁".into(), drop: false, remainder: None, before: None }, &before)?;
                         return Err(CoreError::new(ErrorCode::Conflicts, "补丁和现在的代码有冲突，请逐个处理"));
                     }
                     Err(overwrite_error(err))
@@ -153,20 +154,28 @@ impl Session {
         let fs = self.patch_tmp("")?;
         let f = std::path::PathBuf::from(&fs);
         let res = (|| {
-            let out = format!("--output={fs}");
-            let mut args = vec!["diff", "--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-renames", out.as_str(), a, b, "--"];
-            args.extend(paths.iter().map(String::as_str));
-            git_cli::run(dir, &args, None)?;
-            if std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0) == 0 {
+            // `git diff` can't take paths from a file, so many of them go in several runs (without rename detection each
+            // file's part stands on its own)
+            let mut patch = Vec::new();
+            for part in chunks(paths, 20_000) {
+                let specs: Vec<String> = part.iter().map(|p| git_cli::literal(p)).collect();
+                let mut args = vec!["diff", "--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames"];
+                args.extend(["--submodule=short", "--src-prefix=a/", "--dst-prefix=b/", a, b, "--"]);
+                args.extend(specs.iter().map(String::as_str));
+                patch.extend(git_cli::run_raw(dir, &args, None, &[])?);
+            }
+            std::fs::write(&f, &patch).map_err(|e| CoreError::git("保存补丁失败", e))?;
+            if patch.is_empty() {
                 return Err(CoreError::new(ErrorCode::NothingSelected, "这几个文件在这个提交里没有改动"));
             }
             refresh_index(dir);
+            let before = self.before_restore()?;
             match git_cli::run(dir, &["apply", "--3way", "--binary", &fs], None) {
                 Ok(_) => Ok(()),
                 Err(err) => {
                     if self.index_has_conflicts() {
                         let label = if revert { "还原的改动" } else { "拣选的改动" };
-                        self.set_unstash(&Unstash { source: UnstashSource::Patch, id: String::new(), label: label.into(), drop: false, remainder: None })?;
+                        self.stopped_restore(Unstash { source: UnstashSource::Patch, id: String::new(), label: label.into(), drop: false, remainder: None, before: None }, &before)?;
                         return Err(CoreError::new(ErrorCode::Conflicts, "这些改动和现在的代码有冲突，请逐个处理"));
                     }
                     let stderr = err.detail.as_ref().and_then(|d| d.get("stderr")).and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -196,7 +205,7 @@ impl Session {
             .to_string();
         let exists = git_cli::run(dir, &["cat-file", "-e", "--end-of-options", &format!("{commit}:{path}")], None).is_ok();
         if exists {
-            git_cli::run(dir, &["restore", &format!("--source={commit}"), "--worktree", "--", path], None)?;
+            git_cli::run(dir, &["restore", &format!("--source={commit}"), "--worktree", "--", &git_cli::literal(path)], None)?;
         } else {
             let full = crate::file_history::inside_worktree(dir, path)?;
             if full.exists() {
@@ -205,6 +214,23 @@ impl Session {
         }
         Ok(())
     }
+}
+
+/// Split paths into runs of at most `max` bytes each (at least one path per run)
+fn chunks(paths: &[String], max: usize) -> Vec<&[String]> {
+    let mut out = Vec::new();
+    let (mut start, mut len) = (0, 0);
+    for (i, p) in paths.iter().enumerate() {
+        // Each path also gets a prefix and a separator on the command line
+        let n = p.len() + 12;
+        if i > start && len + n > max {
+            out.push(&paths[start..i]);
+            (start, len) = (i, 0);
+        }
+        len += n;
+    }
+    out.push(&paths[start..]);
+    out
 }
 
 /// Combine `git apply --numstat -z` with `--summary` creates and deletes into a file list

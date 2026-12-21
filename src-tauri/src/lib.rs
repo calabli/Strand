@@ -1234,16 +1234,16 @@ async fn remote_push_preview(state: State<'_, AppState>, to: Option<String>, rem
 }
 
 #[tauri::command]
-async fn remote_push(app: AppHandle, state: State<'_, AppState>, task_id: String, force: bool, tags: bool, to: Option<String>, remote: Option<String>) -> CmdResult<Written<()>> {
+async fn remote_push(app: AppHandle, state: State<'_, AppState>, task_id: String, opts: PushOptions) -> CmdResult<Written<()>> {
     let _guard = acquire_net(&state)?;
     let task_guard = TaskGuard::register(&state, task_id.clone())?;
     let (orig_path, branch) = with_repo(&state, |s| Ok((s.path().to_path_buf(), s.state()?.head.branch.unwrap_or_default()))).await?;
-    let log = NetLog::Push(match &to {
+    let log = NetLog::Push(match &opts.to {
         Some(id) => format!("推送 {branch} 到 {} 为止", id.chars().take(7).collect::<String>()),
-        None if force => format!("强制推送 {branch}"),
+        None if opts.force => format!("强制推送 {branch}"),
         None => format!("推送 {branch}"),
     });
-    net_task_with(app, &state, task_guard, orig_path, task_id, log, move |p, c, pr| remote::push(p, &PushOptions { force, tags, to, remote }, c, pr)).await
+    net_task_with(app, &state, task_guard, orig_path, task_id, log, move |p, c, pr| remote::push(p, &opts, c, pr)).await
 }
 
 /// Push one tag (spec §6.5, §7.4)
@@ -1717,7 +1717,7 @@ fn read_bounded_text(path: &std::path::Path) -> CmdResult<PatchFileText> {
         return Err(CoreError::new(ErrorCode::InvalidRange, "文件太大（超过 20 MB）"));
     }
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    Ok(PatchFileText { text: String::from_utf8_lossy(&b).into_owned(), name })
+    Ok(PatchFileText { text: strand_core::lossless::decode(&b), name })
 }
 
 /// Save patch text via the native system save dialog (the destination path never crosses IPC from the WebView)
@@ -1736,7 +1736,7 @@ async fn patch_save_dialog(app: AppHandle, default_name: String, text: String, t
             return Ok(false);
         };
         let path = fp.into_path().map_err(|e| CoreError::git("保存文件失败", e))?;
-        std::fs::write(&path, text).map_err(|e| CoreError::git("保存文件失败", e))?;
+        std::fs::write(&path, strand_core::lossless::encode(&text)).map_err(|e| CoreError::git("保存文件失败", e))?;
         Ok(true)
     })
     .await

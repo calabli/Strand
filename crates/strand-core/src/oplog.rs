@@ -9,6 +9,10 @@
 //! - files are checked by path: only files this step changed are touched, so later edits to other files are kept; `STATE_DIVERGED` when the same file changed again.
 //!
 //! The log is stored in `.git/strand/oplog.json`, keeping the latest 200 entries and 30 days. The redo list is in memory only and cleared on restart.
+//!
+//! Every window is its own process, and several can have the same repository open: each change to the log takes a file lock and starts
+//! from the file as it is then ([`Session::oplog_begin`]). Linked worktrees have a log each but share all refs, so their
+//! entries are kept under `refs/strand/wt/<worktree>/<id>` instead.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -22,6 +26,10 @@ use crate::repo::Session;
 const MAX_ENTRIES: usize = 200;
 const MAX_AGE_SECS: i64 = 30 * 86_400;
 const KEEP_PREFIX: &str = "refs/strand/ops/";
+const WORKTREE_KEEP_PREFIX: &str = "refs/strand/wt/";
+
+/// The settings of each local branch (`branch.<name>.*`, such as its upstream): branch → (key, value) pairs
+type BranchConfig = BTreeMap<String, Vec<(String, String)>>;
 
 /// Operation category. Pushes only appear on the timeline and can't be undone.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -54,6 +62,9 @@ pub struct Snapshot {
     pub head: HeadRef,
     /// Local branches and tags: full ref name → object hash
     pub refs: BTreeMap<String, String>,
+    /// Git keeps these outside the refs and drops them with the branch
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub branch_config: BranchConfig,
     /// The tree for the index; none for bare repositories
     pub index: Option<String>,
     /// The tree for tracked worktree files; none for bare repositories
@@ -116,6 +127,9 @@ struct Side {
     head: HeadRef,
     /// Where the refs changed by this step are on this side; `None` means it doesn't exist
     refs: BTreeMap<String, Option<String>>,
+    /// Settings of the branches this step created, deleted or renamed, on this side; none in entries from earlier versions
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch_config: Option<BranchConfig>,
     index: Option<String>,
     worktree: Option<String>,
     /// When this step changed the stash list, the full list on this side
@@ -196,6 +210,8 @@ pub struct OpList {
 #[derive(Default)]
 pub struct OpLog {
     file: Option<File>,
+    /// Modification time and length of `oplog.json` when `file` was read or written
+    stamp: Option<(std::time::SystemTime, u64)>,
     /// The redo list: each item is the entries touched by one undo (undoing several steps at once is one item), in undo order
     redo: Vec<Vec<u64>>,
 }
@@ -217,23 +233,64 @@ impl Session {
         Ok(self.git2()?.path().join("strand"))
     }
 
+    /// The log as it is on disk now: read again when another window has written it. To change it, call [`Self::oplog_begin`] first.
     fn oplog_file(&mut self) -> Result<&mut File> {
-        if self.oplog.file.is_none() {
-            let path = self.oplog_dir()?.join("oplog.json");
-            let mut f: File = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-            // The redo list isn't kept across restarts; also release keep refs of dropped undone entries
-            let dropped: Vec<u64> = f.entries.iter().filter(|e| e.undone).map(|e| e.id).collect();
-            f.entries.retain(|e| !e.undone);
-            if !dropped.is_empty()
-                && let Ok(repo) = self.git2()
-            {
-                for id in dropped {
-                    delete_keep_refs(&repo, id);
-                }
-            }
-            self.oplog.file = Some(f);
+        let path = self.oplog_dir()?.join("oplog.json");
+        let stamp = file_stamp(&path);
+        if self.oplog.file.is_none() || stamp != self.oplog.stamp {
+            self.oplog_read(&path, stamp);
         }
         Ok(self.oplog.file.as_mut().expect("刚读过"))
+    }
+
+    fn oplog_read(&mut self, path: &Path, stamp: Option<(std::time::SystemTime, u64)>) {
+        let first = self.oplog.file.is_none();
+        let f: File = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        // Entries made in a linked worktree by an earlier version were kept under names shared with the main folder: keep them under this worktree's own
+        if first
+            && !f.entries.is_empty()
+            && let Ok(repo) = self.git2()
+            && repo.is_worktree()
+            && repo.references_glob(&format!("{}*", keep_prefix(&repo))).is_ok_and(|mut r| r.next().is_none())
+        {
+            for e in &f.entries {
+                let _ = self.keep(e);
+            }
+        }
+        self.oplog.file = Some(f);
+        self.oplog.stamp = stamp;
+    }
+
+    /// Start changing the log: wait for other windows and read what they wrote. Hold the returned lock until [`Self::oplog_save`]
+    /// is done, and don't call this again meanwhile.
+    fn oplog_begin(&mut self) -> Result<Option<crate::file_lock::FileLock>> {
+        let dir = self.oplog_dir()?;
+        let lock = match crate::file_lock::lock_within(&dir.join("oplog.lock"), std::time::Duration::from_secs(10)) {
+            Ok(Some(l)) => Some(l),
+            Ok(None) => return Err(CoreError::new(ErrorCode::RepoBusy, "另一个窗口正在写操作日志")),
+            // The file system has no locks: carry on without
+            Err(_) => None,
+        };
+        let path = dir.join("oplog.json");
+        self.oplog_read(&path, file_stamp(&path));
+        Ok(lock)
+    }
+
+    /// Forget the recorded start of a stopped operation
+    fn clear_pending(&mut self) -> Result<()> {
+        if self.oplog_file()?.pending.is_none() {
+            return Ok(());
+        }
+        let _lock = self.oplog_begin()?;
+        self.oplog_file()?.pending = None;
+        self.oplog_save()
+    }
+
+    /// Drop redo steps another window has made impossible by writing a new entry
+    fn prune_redo(&mut self) -> Result<()> {
+        let undone: BTreeSet<u64> = self.oplog_file()?.entries.iter().filter(|e| e.undone).map(|e| e.id).collect();
+        self.oplog.redo.retain(|g| g.iter().all(|id| undone.contains(id)));
+        Ok(())
     }
 
     fn oplog_save(&mut self) -> Result<()> {
@@ -241,9 +298,11 @@ impl Session {
         let f = self.oplog_file()?;
         let data = serde_json::to_vec_pretty(f).map_err(|e| CoreError::git("保存操作日志失败", e))?;
         std::fs::create_dir_all(&dir).map_err(|e| CoreError::git("保存操作日志失败", e))?;
-        let tmp = dir.join("oplog.json.tmp");
-        std::fs::write(&tmp, data).map_err(|e| CoreError::git("保存操作日志失败", e))?;
-        std::fs::rename(&tmp, dir.join("oplog.json")).map_err(|e| CoreError::git("保存操作日志失败", e))
+        let tmp = dir.join(crate::worktree::scratch_name("oplog.json.tmp"));
+        let path = dir.join("oplog.json");
+        std::fs::write(&tmp, data).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|e| CoreError::git("保存操作日志失败", e))?;
+        self.oplog.stamp = file_stamp(&path);
+        Ok(())
     }
 
     /// A snapshot of the repository now. Tree objects are written to the object database.
@@ -268,7 +327,7 @@ impl Session {
             }
         }
         let stash = self.stash_list()?.into_iter().map(|e| StashRef { id: e.id, message: e.message }).collect();
-        Ok(Snapshot { head, refs, index, worktree, stash, shelf: self.shelf_visible(), files: None, worktrees: None, conflict: None })
+        Ok(Snapshot { head, refs, branch_config: branch_config(&repo), index, worktree, stash, shelf: self.shelf_visible(), files: None, worktrees: None, conflict: None })
     }
 
     /// A normal snapshot plus the files and worktrees `scope` asks to record
@@ -380,9 +439,7 @@ impl Session {
             self.reload()?;
             return op;
         }
-        if self.oplog_file()?.pending.take().is_some() {
-            self.oplog_save()?;
-        }
+        self.clear_pending()?;
         let repo = self.git2()?;
         let trees = if repo.is_bare() {
             self.reload()?;
@@ -420,22 +477,21 @@ impl Session {
 
     fn op_end_scoped(&mut self, label: &str, kind: OpKind, before: Snapshot, scope: &OpScope) -> Result<Option<OpInfo>> {
         if self.state()?.state != RepoMode::Normal {
-            // Never overwrite an already-recorded pre-conflict snapshot when secondary ops (e.g. create branch/tag) run mid-conflict
-            if self.oplog_file()?.pending.is_none() {
-                self.oplog_file()?.pending = Some(Pending { label: label.to_string(), kind, before, scope: scope.clone(), also: Vec::new() });
-            } else if self.snapshot_scoped(scope).is_ok_and(|after| after != before) {
+            let changed = self.oplog_file()?.pending.is_some() && self.snapshot_scoped(scope).is_ok_and(|after| after != before);
+            let _lock = self.oplog_begin()?;
+            let f = self.oplog_file()?;
+            match f.pending.as_mut() {
+                // Never overwrite an already-recorded pre-conflict snapshot when secondary ops (e.g. create branch/tag) run mid-conflict
+                None => f.pending = Some(Pending { label: label.to_string(), kind, before, scope: scope.clone(), also: Vec::new() }),
                 // A later operation that changed something: undoing the stopped one will revert it too, so say so
-                if let Some(p) = self.oplog_file()?.pending.as_mut() {
-                    p.also.push(label.to_string());
-                }
+                Some(p) if changed => p.also.push(label.to_string()),
+                Some(_) => {}
             }
             self.oplog_save()?;
             return Ok(None);
         }
         // A merge that stopped on conflicts and was later aborted elsewhere: its recorded before snapshot is no longer useful
-        if self.oplog_file()?.pending.take().is_some() {
-            self.oplog_save()?;
-        }
+        self.clear_pending()?;
         let after = self.snapshot_scoped(scope)?;
         if after == before {
             return Ok(None);
@@ -455,10 +511,10 @@ impl Session {
         if self.state()?.state != RepoMode::Normal {
             return Ok(None);
         }
-        let Some(p) = self.oplog_file()?.pending.take() else { return Ok(None) };
+        let Some(p) = self.oplog_file()?.pending.clone() else { return Ok(None) };
         let after = self.snapshot_scoped(&p.scope)?;
+        self.clear_pending()?;
         if after == p.before {
-            self.oplog_save()?;
             return Ok(None);
         }
         let label = if p.also.is_empty() { p.label } else { format!("{}（含冲突期间的：{}）", p.label, p.also.join("、")) };
@@ -467,8 +523,8 @@ impl Session {
 
     /// The merge or rebase was aborted: the repository is back to before it started; no entry
     pub fn op_drop_pending(&mut self) -> Result<()> {
-        if self.state()?.state == RepoMode::Normal && self.oplog_file()?.pending.take().is_some() {
-            self.oplog_save()?;
+        if self.state()?.state == RepoMode::Normal {
+            self.clear_pending()?;
         }
         Ok(())
     }
@@ -482,17 +538,54 @@ impl Session {
             self.merge_abort()?;
             return Ok((None, None));
         }
-        let mut before = self.snapshot()?;
+        // Aborting a restore also removes the untracked files it brought back
+        let scope = OpScope { files: self.unstash().and_then(|u| u.before).map(|b| b.untracked).unwrap_or_default(), ..Default::default() };
+        let mut before = self.snapshot_scoped(&scope)?;
         let pending = self.oplog_file()?.pending.clone();
         before.conflict = Some(self.capture_conflict(pending.as_ref(), marks.as_ref())?.to_string());
         crate::console::note(label);
         self.merge_abort()?;
         let note = self.pull_unshelve()?;
-        if self.oplog_file()?.pending.take().is_some() {
-            self.oplog_save()?;
-        }
-        let after = self.snapshot()?;
+        self.clear_pending()?;
+        let after = self.snapshot_scoped(&scope)?;
         Ok((note, Some(self.op_push(label, OpKind::Merge, before, after, true)?)))
+    }
+
+    /// Tracked files that differ from the worktree tree `before`, plus those in conflict
+    pub(crate) fn touched_since(&self, before: &str) -> Result<Vec<String>> {
+        let repo = self.git2()?;
+        let now = worktree_tree(repo.path(), self.path(), &self.oplog_dir()?, None)?.to_string();
+        let mut out: BTreeSet<String> = changes(&repo, &Some(before.to_string()), &Some(now)).into_keys().collect();
+        let index = repo.index().map_err(git_err("读取索引失败"))?;
+        for c in index.conflicts().map_err(git_err("读取冲突失败"))?.flatten() {
+            out.extend([c.ancestor, c.our, c.their].into_iter().flatten().map(|e| String::from_utf8_lossy(&e.path).into_owned()));
+        }
+        Ok(out.into_iter().collect())
+    }
+
+    /// Put these paths back as they are in the trees `index` and `worktree`, in the index and on disk; other paths stay
+    pub(crate) fn restore_paths(&self, index: &str, worktree: &str, paths: &[String]) -> Result<()> {
+        let repo = self.git2()?;
+        let tree = |t: &str| git2::Oid::from_str(t).and_then(|o| repo.find_tree(o)).map_err(git_err("恢复文件失败"));
+        let (it, wt) = (tree(index)?, tree(worktree)?);
+        let files: FileSet = paths.iter().map(|p| (p.clone(), entry_in(Some(&wt), p))).collect();
+        write_set(&repo, self.path(), &files)?;
+        let mut idx = repo.index().map_err(git_err("恢复索引失败"))?;
+        idx.read(true).map_err(git_err("恢复索引失败"))?;
+        for p in paths {
+            // All stages: the path may still be in conflict
+            for stage in 0..=3 {
+                let _ = idx.remove(Path::new(p), stage);
+            }
+            if let Some((id, mode)) = entry_in(Some(&it), p) {
+                idx.add(&index_entry(p, id, mode)).map_err(git_err("恢复索引失败"))?;
+            }
+        }
+        idx.write().map_err(git_err("恢复索引失败"))?;
+        // Left by the stopped merge
+        let _ = std::fs::remove_file(repo.path().join("AUTO_MERGE"));
+        crate::stash::refresh_index(self.path());
+        Ok(())
     }
 
     /// Write the conflict state as a tree: state files under `.git` at their original paths (`git/…`), plus `marks.json` and `pending.json`
@@ -525,11 +618,19 @@ impl Session {
     fn op_push(&mut self, label: &str, kind: OpKind, before: Snapshot, after: Snapshot, undoable: bool) -> Result<OpInfo> {
         let keys: BTreeSet<&String> = before.refs.keys().chain(after.refs.keys()).collect();
         let changed: Vec<String> = keys.into_iter().filter(|k| before.refs.get(*k) != after.refs.get(*k)).cloned().collect();
+        // Settings only go away or move with the branch itself; a branch that just moved keeps its own
+        let made_or_gone: Vec<&str> = changed
+            .iter()
+            .filter(|k| before.refs.contains_key(*k) != after.refs.contains_key(*k))
+            .filter_map(|k| k.strip_prefix("refs/heads/"))
+            .collect();
         let stash_changed = before.stash != after.stash;
         let shelf_changed = before.shelf != after.shelf;
         let side = |s: &Snapshot| Side {
             head: s.head.clone(),
             refs: changed.iter().map(|k| (k.clone(), s.refs.get(k).cloned())).collect(),
+            branch_config: (!made_or_gone.is_empty())
+                .then(|| made_or_gone.iter().filter_map(|b| Some((b.to_string(), s.branch_config.get(*b)?.clone()))).collect()),
             index: s.index.clone(),
             worktree: s.worktree.clone(),
             stash: stash_changed.then(|| s.stash.clone()),
@@ -539,6 +640,7 @@ impl Session {
             conflict: s.conflict.clone(),
         };
         let (b, a) = (side(&before), side(&after));
+        let _lock = self.oplog_begin()?;
         let next_id = self.oplog_file()?.next_id + 1;
         let entry = Entry { id: next_id, label: label.to_string(), kind, time: now(), before: b, after: a, undoable, undone: false, reason: None };
         let op = info(&entry);
@@ -613,13 +715,14 @@ impl Session {
             }
         }
         let sig = git2::Signature::now("Strand", "strand@localhost").map_err(git_err("保存快照失败"))?;
+        let prefix = keep_prefix(&repo);
         let refs: Vec<&git2::Commit> = parents.iter().collect();
         let c = repo
             .commit(None, &sig, &sig, &format!("strand op {}: {}", e.id, e.label), &tree, &refs)
             .map_err(git_err("保存快照失败"))?;
-        repo.reference(&format!("{KEEP_PREFIX}{}", e.id), c, true, "strand: keep op snapshot").map_err(git_err("保存快照失败"))?;
+        repo.reference(&format!("{prefix}{}", e.id), c, true, "strand: keep op snapshot").map_err(git_err("保存快照失败"))?;
         for (i, tag_oid) in extra_tags.into_iter().enumerate() {
-            repo.reference(&format!("{KEEP_PREFIX}{}-tag-{i}", e.id), tag_oid, true, "strand: keep tag snapshot")
+            repo.reference(&format!("{prefix}{}-tag-{i}", e.id), tag_oid, true, "strand: keep tag snapshot")
                 .map_err(git_err("保存快照失败"))?;
         }
         Ok(())
@@ -627,7 +730,9 @@ impl Session {
 
     /// Recent entries (newest first)
     pub fn oplog_list(&mut self, limit: usize) -> Result<OpList> {
+        self.prune_redo()?;
         let can_redo = !self.oplog.redo.is_empty();
+        let redoable: BTreeSet<u64> = self.oplog.redo.iter().flatten().copied().collect();
         // The repository changed elsewhere after the latest step (committed or switched branches on the command line, changed files it changed):
         // this step and earlier ones show as not undoable. Display only, not written to the log; it recovers if the external change is reverted.
         let top = self.oplog_file()?.entries.iter().rev().find(|e| !e.undone && e.kind != OpKind::Push && e.undoable).cloned();
@@ -637,6 +742,8 @@ impl Session {
             .entries
             .iter()
             .rev()
+            // Undone in another window or before a restart: can't be redone from here, and the next operation drops them
+            .filter(|e| !e.undone || redoable.contains(&e.id))
             .take(limit)
             .map(|e| {
                 let mut i = info(e);
@@ -700,6 +807,7 @@ impl Session {
             }
         }
         let root = self.path();
+        let left_out = left_out(&repo, root);
         // Content only; symlinks and file modes are left to the full check on undo. Files to compare are collected first
         // so the ones needing Git's clean filters are hashed in one batch
         let mut compare: Vec<(String, git2::Oid)> = Vec::new();
@@ -707,6 +815,7 @@ impl Session {
             match want {
                 // Submodule gitlinks (0o160000) aren't regular files managed by oplog worktree snapshots
                 Some((_, 0o160000 | 0o120000)) => {}
+                Some(_) if left_out(&p) => {}
                 Some((id, _)) => compare.push((p, id)),
                 None => {
                     let full = root.join(&p);
@@ -772,7 +881,7 @@ impl Session {
         if !done.is_empty() && !back_in_conflict {
             self.oplog.redo.push(done.iter().map(|o| o.id).collect());
         }
-        self.oplog_save()
+        Ok(())
     }
 
     /// Redo the latest undo (several steps undone at once are restored together)
@@ -780,6 +889,7 @@ impl Session {
         if self.state()?.state != RepoMode::Normal {
             return Err(CoreError::new(ErrorCode::MergeInProgress, "合并或变基还没完成，先完成或中止"));
         }
+        self.prune_redo()?;
         let Some(group) = self.oplog.redo.pop() else {
             return Err(CoreError::new(ErrorCode::NotFound, "没有可以重做的操作"));
         };
@@ -791,12 +901,10 @@ impl Session {
                     // Steps not redone stay in the redo list
                     let rest: Vec<u64> = group[..group.len() - i].to_vec();
                     self.oplog.redo.push(rest);
-                    self.oplog_save()?;
                     return Err(e);
                 }
             }
         }
-        self.oplog_save()?;
         Ok(done)
     }
 
@@ -835,6 +943,7 @@ impl Session {
                 if undo {
                     // This entry and earlier ones can no longer be undone automatically
                     let why = "仓库在别处被修改过".to_string();
+                    let _lock = self.oplog_begin()?;
                     for x in self.oplog_file()?.entries.iter_mut().filter(|x| x.id <= id) {
                         x.undoable = false;
                         x.reason = Some(why.clone());
@@ -850,6 +959,7 @@ impl Session {
             crate::git_cli::run(self.path(), &["worktree", "remove", &w.path], None)?;
         }
         apply(&repo, to, &plan, self.path())?;
+        restore_branch_config(self.path(), to);
         self.invalidate_status_cache();
         for w in &plan.add_worktrees {
             match (&w.branch, &w.detached) {
@@ -864,14 +974,25 @@ impl Session {
         if let Some(ids) = &to.shelf {
             self.shelf_set_visible(ids)?;
         }
-        if let Some(t) = &to.conflict {
-            let pending = restore_conflict(&repo, t)?;
-            self.oplog_file()?.pending = pending;
-        }
+        let pending = match &to.conflict {
+            Some(t) => Some(restore_conflict(&repo, t)?),
+            None => None,
+        };
+        let _lock = self.oplog_begin()?;
         let f = self.oplog_file()?;
-        let x = f.entries.iter_mut().find(|x| x.id == id).expect("刚找到");
-        x.undone = undo;
-        Ok(info(x))
+        if let Some(p) = pending {
+            f.pending = p;
+        }
+        // Another window may have dropped the entry meanwhile; the repository is restored all the same
+        let op = match f.entries.iter_mut().find(|x| x.id == id) {
+            Some(x) => {
+                x.undone = undo;
+                info(x)
+            }
+            None => OpInfo { undone: undo, ..info(&e) },
+        };
+        self.oplog_save()?;
+        Ok(op)
     }
 }
 
@@ -892,6 +1013,7 @@ const CONFLICT_FILES: &[&str] = &[
     "sequencer",
     "strand/conflicts.json",
     "strand/squash",
+    "strand/fixup",
     "strand/pull-shelf",
     "strand/unstash.json",
 ];
@@ -1007,11 +1129,86 @@ fn recorded(label: &str, op: Result<Option<OpInfo>>) -> Option<OpInfo> {
     })
 }
 
-fn delete_keep_refs(repo: &git2::Repository, id: u64) {
-    let exact = format!("{KEEP_PREFIX}{id}");
-    let prefix = format!("{KEEP_PREFIX}{id}-");
+fn file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+/// Part of a ref name standing for a linked worktree; hashed, as its name may not be valid in a ref
+fn worktree_key(name: &str) -> String {
+    git2::Oid::hash_object(git2::ObjectType::Blob, name.as_bytes()).map(|o| o.to_string()[..16].to_string()).unwrap_or_default()
+}
+
+/// Where this worktree's keep refs are. Not `refs/worktree/`: git's cleanup only follows that for the worktree it runs in.
+fn keep_prefix(repo: &git2::Repository) -> String {
+    match repo.path().file_name() {
+        Some(n) if repo.is_worktree() => format!("{WORKTREE_KEEP_PREFIX}{}/", worktree_key(&n.to_string_lossy())),
+        _ => KEEP_PREFIX.to_string(),
+    }
+}
+
+/// After a linked worktree is removed (its log goes with it): release what its entries kept
+pub(crate) fn drop_removed_worktree_refs(repo: &git2::Repository) {
+    let live: Vec<String> = match std::fs::read_dir(repo.commondir().join("worktrees")) {
+        Ok(rd) => rd.flatten().map(|d| format!("{WORKTREE_KEEP_PREFIX}{}/", worktree_key(&d.file_name().to_string_lossy()))).collect(),
+        // Git removes the folder with the last worktree
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        // Unknown which are left: keep everything
+        Err(_) => return,
+    };
     let names: Vec<String> = repo
-        .references_glob(&format!("{KEEP_PREFIX}*"))
+        .references_glob(&format!("{WORKTREE_KEEP_PREFIX}*"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|r| r.name().ok().map(str::to_string))
+        .filter(|n| !live.iter().any(|p| n.starts_with(p)))
+        .collect();
+    for n in names {
+        if let Ok(mut r) = repo.find_reference(&n) {
+            let _ = r.delete();
+        }
+    }
+}
+
+/// `branch.<name>.<key>` settings in the repository's own configuration
+fn branch_config(repo: &git2::Repository) -> BranchConfig {
+    let mut out = BranchConfig::new();
+    let Ok(cfg) = repo.config().and_then(|c| c.open_level(git2::ConfigLevel::Local)) else { return out };
+    let Ok(entries) = cfg.entries(Some("^branch\\.")) else { return out };
+    let _ = entries.for_each(|e| {
+        if let (Ok(name), Ok(value)) = (e.name(), e.value())
+            && let Some((branch, key)) = name.strip_prefix("branch.").and_then(|n| n.rsplit_once('.'))
+        {
+            out.entry(branch.to_string()).or_default().push((key.to_string(), value.to_string()));
+        }
+    });
+    out
+}
+
+/// Give the branches a step created or deleted the settings they had on the side being restored
+fn restore_branch_config(root: &Path, to: &Side) {
+    let Some(want) = &to.branch_config else { return };
+    for (name, at) in to.refs.iter().filter_map(|(k, v)| Some((k.strip_prefix("refs/heads/")?, v))) {
+        let had = want.get(name);
+        // A branch that only moved isn't recorded: leave its settings alone
+        if had.is_none() && at.is_some() {
+            continue;
+        }
+        let section = format!("branch.{name}");
+        let _ = crate::git_cli::run(root, &["config", "--local", "--remove-section", &section], None);
+        for (key, value) in had.into_iter().flatten() {
+            let _ = crate::git_cli::run(root, &["config", "--local", "--add", &format!("{section}.{key}"), value], None);
+        }
+    }
+}
+
+fn delete_keep_refs(repo: &git2::Repository, id: u64) {
+    let base = keep_prefix(repo);
+    let exact = format!("{base}{id}");
+    let prefix = format!("{base}{id}-");
+    let names: Vec<String> = repo
+        .references_glob(&format!("{base}*"))
         .into_iter()
         .flatten()
         .flatten()
@@ -1028,7 +1225,7 @@ fn delete_keep_refs(repo: &git2::Repository, id: u64) {
 /// Which of these worktree files don't match their Git blob, accounting for `core.autocrlf`, `.gitattributes` clean
 /// filters and Git LFS. Raw bytes and LFS pointers are checked here; the rest (on Windows with autocrlf, every text
 /// file) go through Git's clean filters in one `git hash-object --stdin-paths` call, not one process per file.
-fn worktree_mismatches(repo: &git2::Repository, root: &Path, files: &[(String, git2::Oid)]) -> Vec<String> {
+pub(crate) fn worktree_mismatches(repo: &git2::Repository, root: &Path, files: &[(String, git2::Oid)]) -> Vec<String> {
     let mut bad = Vec::new();
     let mut filtered: Vec<&(String, git2::Oid)> = Vec::new();
     for item @ (rel, id) in files {
@@ -1093,7 +1290,7 @@ fn snapshot_trees(git_dir: &Path, workdir: &Path, scratch: &Path, pre: Option<&s
 /// `pre` is `git status --porcelain=v2` output already run (runs it if absent).
 fn worktree_tree(git_dir: &Path, workdir: &Path, scratch: &Path, pre: Option<&str>) -> Result<git2::Oid> {
     std::fs::create_dir_all(scratch).map_err(|e| CoreError::git("拍快照失败", e))?;
-    let tmp = scratch.join("snapshot-index");
+    let tmp = scratch.join(crate::worktree::scratch_name("snapshot-index"));
     let src = git_dir.join("index");
     if src.exists() {
         std::fs::copy(&src, &tmp).map_err(|e| CoreError::git("拍快照失败", e))?;
@@ -1362,11 +1559,20 @@ fn apply(repo: &git2::Repository, to: &Side, plan: &Plan, root: &Path) -> Result
     if repo.is_bare() {
         return Ok(());
     }
+    // Files left out by a sparse checkout stay left out: only their index entries change
+    let is_left_out = left_out(repo, root);
+    let skip: BTreeSet<&String> = plan.index.keys().chain(plan.worktree.keys()).filter(|p| is_left_out(p)).collect();
     if !plan.index.is_empty() {
         let mut idx = repo.index().map_err(git_err("恢复索引失败"))?;
         for (p, v) in &plan.index {
             match v {
-                Some((id, mode)) => idx.add(&index_entry(p, *id, *mode)).map_err(git_err("恢复索引失败"))?,
+                Some((id, mode)) => {
+                    let mut e = index_entry(p, *id, *mode);
+                    if skip.contains(p) {
+                        e.flags_extended |= SKIP_WORKTREE;
+                    }
+                    idx.add(&e).map_err(git_err("恢复索引失败"))?
+                }
                 None => {
                     let _ = idx.remove_path(Path::new(p));
                 }
@@ -1374,8 +1580,34 @@ fn apply(repo: &git2::Repository, to: &Side, plan: &Plan, root: &Path) -> Result
         }
         idx.write().map_err(git_err("恢复索引失败"))?;
     }
-    write_set(repo, root, &plan.worktree)?;
-    write_set(repo, root, &plan.files)
+    let worktree: FileSet = plan.worktree.iter().filter(|(p, _)| !skip.contains(p)).map(|(p, v)| (p.clone(), *v)).collect();
+    write_set(repo, root, &worktree)?;
+    write_set(repo, root, &plan.files)?;
+    // Files that come back into the index have no mark to go by: let git leave out the ones outside the chosen folders
+    if sparse_checkout(repo) {
+        crate::stash::refresh_index(root);
+        let _ = crate::git_cli::run(root, &["sparse-checkout", "reapply"], None);
+    }
+    Ok(())
+}
+
+/// Index entry flag for files a sparse checkout leaves out
+const SKIP_WORKTREE: u16 = 1 << 14;
+
+fn sparse_checkout(repo: &git2::Repository) -> bool {
+    repo.config().and_then(|c| c.get_bool("core.sparseCheckout")).unwrap_or(false)
+}
+
+/// Tells which paths a sparse checkout leaves out: marked so in the index as it is now, and not on disk
+fn left_out(repo: &git2::Repository, root: &Path) -> impl Fn(&str) -> bool + use<> {
+    let marked: BTreeSet<String> = match repo.index() {
+        Ok(idx) if sparse_checkout(repo) => {
+            idx.iter().filter(|e| e.flags_extended & SKIP_WORKTREE != 0).map(|e| String::from_utf8_lossy(&e.path).into_owned()).collect()
+        }
+        _ => BTreeSet::new(),
+    };
+    let root = root.to_path_buf();
+    move |p| marked.contains(p) && root.join(p).symlink_metadata().is_err()
 }
 
 /// Write these worktree files as they are in the target (`None` deletes)

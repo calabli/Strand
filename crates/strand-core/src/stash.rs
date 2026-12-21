@@ -7,7 +7,7 @@
 //!
 //! When restoring conflicts with the worktree, the repository enters "restore in progress" (`RepoMode::Unstashing`) and the conflict resolution flow (§8) takes over;
 //! "yours" is the worktree and "theirs" is the restored changes. `.git/strand/unstash.json` records what is being restored;
-//! the stash entry (pop) or shelf entry is only deleted on finish; on abort `git reset --merge` goes back to before the restore and the entry stays.
+//! the stash entry (pop) or shelf entry is only deleted on finish; on abort the files the restore touched go back to how they were before it (recorded in `unstash.json`) and the entry stays.
 
 use std::path::PathBuf;
 
@@ -71,6 +71,21 @@ pub struct Unstash {
     /// When restoring only some files of a shelf entry, the entry the remaining files were saved as; deleted when the restore is aborted (the original entry still exists)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remainder: Option<u64>,
+    /// How to go back when it is aborted; none in a record left by an earlier version
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<BeforeRestore>,
+}
+
+/// The repository just before a restore that stopped in conflicts
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BeforeRestore {
+    /// Trees for the index and the tracked worktree files
+    pub index: String,
+    pub worktree: String,
+    /// The files the restore changed
+    pub touched: Vec<String>,
+    /// Untracked files it brought back from the stash
+    pub untracked: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -128,7 +143,11 @@ impl Session {
     /// Untracked files kept in a stash (made with -u); empty otherwise
     pub fn stash_untracked_files(&self, index: usize) -> Result<Vec<String>> {
         let e = self.stash_at(index)?;
-        match crate::history::stash_untracked(&self.git2()?, &e.id) {
+        self.untracked_of(&e.id)
+    }
+
+    fn untracked_of(&self, stash: &str) -> Result<Vec<String>> {
+        match crate::history::stash_untracked(&self.git2()?, stash) {
             Some(u) => Ok(self.commit_files(&u)?.into_iter().map(|f| f.path).collect()),
             None => Ok(Vec::new()),
         }
@@ -140,7 +159,8 @@ impl Session {
     pub fn stash_branch(&self, index: usize, name: &str) -> Result<()> {
         self.require_clean_state()?;
         self.check_branch_name(name)?;
-        self.stash_at(index)?;
+        let e = self.stash_at(index)?;
+        self.check_stash_untracked(&e)?;
         git_cli::run(self.path(), &["stash", "branch", name.trim(), &format!("stash@{{{index}}}")], None).map(|_| ())
     }
 
@@ -173,6 +193,8 @@ impl Session {
     pub fn stash_apply(&self, index: usize, drop: bool) -> Result<()> {
         self.require_clean_state()?;
         let e = self.stash_at(index)?;
+        self.check_stash_untracked(&e)?;
+        let before = self.before_restore()?;
         let r = git_cli::run(self.path(), &["stash", "apply", &e.id], None);
         match r {
             Ok(_) => {
@@ -183,12 +205,24 @@ impl Session {
             }
             Err(err) => {
                 if self.index_has_conflicts() {
-                    self.set_unstash(&Unstash { source: UnstashSource::Stash, id: e.id.clone(), label: e.message.clone(), drop, remainder: None })?;
+                    self.stopped_restore(Unstash { source: UnstashSource::Stash, id: e.id.clone(), label: e.message.clone(), drop, remainder: None, before: None }, &before)?;
                     return Err(CoreError::new(ErrorCode::Conflicts, "取回的改动和工作区有冲突，请逐个处理"));
                 }
                 Err(overwrite_error(err))
             }
         }
+    }
+
+    /// Git restores the tracked changes of a stash first and only then notices that an untracked file is in the way,
+    /// leaving it half restored: check for those files before starting
+    fn check_stash_untracked(&self, e: &StashEntry) -> Result<()> {
+        let exist: Vec<String> = self.untracked_of(&e.id)?.into_iter().filter(|p| self.path().join(p).symlink_metadata().is_ok()).collect();
+        if exist.is_empty() {
+            return Ok(());
+        }
+        let shown = exist.iter().take(5).map(String::as_str).collect::<Vec<_>>().join("、");
+        Err(CoreError::new(ErrorCode::WorktreeConflict, format!("贮藏里的 {} 个未跟踪文件在工作区里已经有了，先移走或改名再取回：{shown}", exist.len()))
+            .with_detail(serde_json::json!({ "files": exist })))
     }
 
     pub fn stash_drop(&self, index: usize) -> Result<()> {
@@ -282,8 +316,9 @@ impl Session {
         if files.is_empty() {
             return Err(CoreError::new(ErrorCode::NothingSelected, "选中的文件没有改动"));
         }
-        let patch = self.shelf_patch_text(paths, &untracked)?;
-        if patch.trim().is_empty() {
+        let all: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let patch = self.changes_patch(&all, true)?;
+        if patch.is_empty() {
             return Err(CoreError::new(ErrorCode::NothingSelected, "选中的文件没有改动"));
         }
         let mut idx = self.shelf_read()?;
@@ -292,7 +327,7 @@ impl Session {
         let dir = self.shelf_dir()?;
         std::fs::create_dir_all(&dir).map_err(io("保存暂存架失败"))?;
         // Write the patch before changing the worktree: if it can't be written, change nothing (spec §15: data safety)
-        std::fs::write(dir.join(format!("{id}.patch")), patch.as_bytes()).map_err(io("保存暂存架失败"))?;
+        std::fs::write(dir.join(format!("{id}.patch")), &patch).map_err(io("保存暂存架失败"))?;
         let name = if name.trim().is_empty() { format!("改动 · {id}") } else { name.trim().to_string() };
         let base = self.git2()?.head().ok().and_then(|h| h.target()).map(|o| o.to_string()).unwrap_or_default();
         let entry = ShelfEntry { id, name, time: now(), files, base, deleted: None };
@@ -300,9 +335,7 @@ impl Session {
         self.shelf_write(&idx)?;
         let tracked: Vec<&str> = paths.iter().filter(|p| !untracked.contains(p)).map(String::as_str).collect();
         if !tracked.is_empty() {
-            let mut restore: Vec<&str> = vec!["restore", "--source=HEAD", "--staged", "--worktree", "--"];
-            restore.extend(tracked);
-            git_cli::run(self.path(), &restore, None)?;
+            git_cli::run_paths(self.path(), &["restore", "--source=HEAD", "--staged", "--worktree"], &tracked, &[])?;
         }
         // Shelved untracked files leave the worktree (they're in the patch now)
         for p in &untracked {
@@ -313,32 +346,6 @@ impl Session {
         Ok(entry)
     }
 
-    /// The patch for shelving: `git diff HEAD` of the paths; untracked ones are marked "intent to add" in a temporary
-    /// copy of the index so they appear as new files (the real index is untouched)
-    fn shelf_patch_text(&self, paths: &[String], untracked: &[String]) -> Result<String> {
-        let mut args: Vec<&str> = vec!["diff", "HEAD", "--binary", "--no-color", "--no-ext-diff", "--"];
-        args.extend(paths.iter().map(String::as_str));
-        if untracked.is_empty() {
-            return git_cli::run(self.path(), &args, None);
-        }
-        let git_dir = self.git2()?.path().to_path_buf();
-        let tmp = git_dir.join("strand").join("shelf-index");
-        std::fs::create_dir_all(git_dir.join("strand")).map_err(io("保存暂存架失败"))?;
-        let real = git_dir.join("index");
-        if real.exists() {
-            std::fs::copy(&real, &tmp).map_err(io("保存暂存架失败"))?;
-        } else {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        let idx = tmp.to_string_lossy().to_string();
-        let env = [("GIT_INDEX_FILE", idx.as_str())];
-        let mut add: Vec<&str> = vec!["add", "--intent-to-add", "--"];
-        add.extend(untracked.iter().map(String::as_str));
-        let r = git_cli::run_env(self.path(), &add, None, &env).and_then(|_| git_cli::run_env(self.path(), &args, None, &env));
-        let _ = std::fs::remove_file(&tmp);
-        r
-    }
-
     /// Restore a shelf entry to the worktree and delete the entry. On conflicts with the worktree enters "restore in progress" and returns `CONFLICTS`.
     pub fn shelf_restore(&self, id: u64) -> Result<()> {
         self.require_clean_state()?;
@@ -346,6 +353,7 @@ impl Session {
         let patch = self.shelf_dir()?.join(format!("{id}.patch"));
         let p = patch.to_string_lossy().to_string();
         refresh_index(self.path());
+        let before = self.before_restore()?;
         match git_cli::run(self.path(), &["apply", "--3way", "--binary", &p], None) {
             Ok(_) => {
                 self.unstage_restored_untracked(&entry, None);
@@ -353,7 +361,7 @@ impl Session {
             }
             Err(err) => {
                 if self.index_has_conflicts() {
-                    self.set_unstash(&Unstash { source: UnstashSource::Shelf, id: id.to_string(), label: entry.name, drop: true, remainder: None })?;
+                    self.stopped_restore(Unstash { source: UnstashSource::Shelf, id: id.to_string(), label: entry.name, drop: true, remainder: None, before: None }, &before)?;
                     return Err(CoreError::new(ErrorCode::Conflicts, "取回的改动和工作区有冲突，请逐个处理"));
                 }
                 Err(overwrite_error(err))
@@ -380,6 +388,8 @@ impl Session {
             return self.shelf_restore(id);
         }
         let dir = self.shelf_dir()?;
+        refresh_index(self.path());
+        let before = self.before_restore()?;
         // Save the rest as a new entry first: if it can't be written, change nothing
         let rest_id = self.shelf_add_rest(&entry, &keep)?;
 
@@ -387,7 +397,6 @@ impl Session {
         let taken: Vec<u8> = take.iter().flat_map(|(_, b)| b.iter().copied()).collect();
         std::fs::write(&part, &taken).map_err(io("取回失败"))?;
         let p = part.to_string_lossy().to_string();
-        refresh_index(self.path());
         let r = git_cli::run(self.path(), &["apply", "--3way", "--binary", &p], None);
         let _ = std::fs::remove_file(&part);
         match r {
@@ -397,7 +406,7 @@ impl Session {
             }
             Err(err) => {
                 if self.index_has_conflicts() {
-                    self.set_unstash(&Unstash { source: UnstashSource::Shelf, id: id.to_string(), label: entry.name, drop: true, remainder: Some(rest_id) })?;
+                    self.stopped_restore(Unstash { source: UnstashSource::Shelf, id: id.to_string(), label: entry.name, drop: true, remainder: Some(rest_id), before: None }, &before)?;
                     return Err(CoreError::new(ErrorCode::Conflicts, "取回的改动和工作区有冲突，请逐个处理"));
                 }
                 // Nothing was restored: remove the entry just saved, leaving the original
@@ -440,7 +449,12 @@ impl Session {
             }
         }
         crate::console::note(&format!("拉取前把 {} 个文件的改动搁置到暂存架", st.changes.len()));
-        let e = self.shelf_save("拉取前自动搁置", &paths)?;
+        let e = match self.shelf_save("拉取前自动搁置", &paths) {
+            Ok(e) => e,
+            // Only changes a patch can't hold, such as edits inside a submodule: they don't get in the way of the pull
+            Err(e) if e.code == ErrorCode::NothingSelected => return Ok(None),
+            Err(e) => return Err(e),
+        };
         std::fs::write(self.strand_dir()?.join("pull-shelf"), e.id.to_string()).map_err(io("保存暂存架失败"))?;
         Ok(Some(e))
     }
@@ -512,9 +526,9 @@ impl Session {
         for n in names {
             let spec = format!("HEAD:{n}");
             if git_cli::run(self.path(), &["cat-file", "-e", &spec], None).is_ok() {
-                git_cli::run(self.path(), &["checkout", "HEAD", "--", n], None)?;
+                git_cli::run(self.path(), &["checkout", "HEAD", "--", &git_cli::literal(n)], None)?;
             } else {
-                git_cli::run(self.path(), &["rm", "-q", "-f", "--cached", "--ignore-unmatch", "--", n], None)?;
+                git_cli::run(self.path(), &["rm", "-q", "-f", "--cached", "--ignore-unmatch", "--", &git_cli::literal(n)], None)?;
                 let _ = std::fs::remove_file(self.path().join(n));
             }
         }
@@ -593,9 +607,7 @@ impl Session {
         if files.is_empty() {
             return;
         }
-        let mut args = vec!["rm", "--cached", "--quiet", "--ignore-unmatch", "--"];
-        args.extend(files);
-        let _ = git_cli::run(self.path(), &args, None);
+        let _ = git_cli::run_paths(self.path(), &["rm", "--cached", "--quiet", "--ignore-unmatch"], &files, &[]);
     }
 
     // ---------- Conflicts when restoring ----------
@@ -615,7 +627,23 @@ impl Session {
         Ok(self.strand_dir()?.join("unstash.json"))
     }
 
-    pub(crate) fn set_unstash(&self, u: &Unstash) -> Result<()> {
+    /// Remember the index and worktree before a restore, for [`Session::stopped_restore`]
+    pub(crate) fn before_restore(&self) -> Result<BeforeRestore> {
+        let s = self.snapshot()?;
+        Ok(BeforeRestore { index: s.index.unwrap_or_default(), worktree: s.worktree.unwrap_or_default(), ..Default::default() })
+    }
+
+    /// A restore stopped in conflicts: record what is being restored and what it changed, so it can be finished or aborted
+    pub(crate) fn stopped_restore(&self, mut u: Unstash, before: &BeforeRestore) -> Result<()> {
+        let untracked = if u.source == UnstashSource::Stash { self.untracked_of(&u.id).unwrap_or_default() } else { Vec::new() };
+        // Without the list of touched files (the worktree couldn't be read) aborting falls back to `git reset --merge`
+        if let Ok(touched) = self.touched_since(&before.worktree) {
+            u.before = Some(BeforeRestore { touched, untracked, ..before.clone() });
+        }
+        self.set_unstash(&u)
+    }
+
+    fn set_unstash(&self, u: &Unstash) -> Result<()> {
         let f = self.unstash_file()?;
         std::fs::create_dir_all(f.parent().expect("有上级目录")).map_err(io("保存取回状态失败"))?;
         std::fs::write(f, serde_json::to_vec(u).unwrap_or_default()).map_err(io("保存取回状态失败"))
@@ -652,10 +680,42 @@ impl Session {
         Ok(())
     }
 
+    /// Delete the untracked files a stash brought back; one that was edited since stays
+    fn remove_restored_untracked(&self, stash: &str, paths: &[String]) -> Result<()> {
+        let repo = self.git2()?;
+        let Some(tree) = crate::history::stash_untracked(&repo, stash).and_then(|u| repo.revparse_single(&u).ok()).and_then(|o| o.peel_to_tree().ok()) else {
+            return Ok(());
+        };
+        for p in paths {
+            let full = self.path().join(p);
+            let Ok(e) = tree.get_path(std::path::Path::new(p)) else { continue };
+            let same = match full.symlink_metadata() {
+                Ok(m) if m.is_symlink() => e.filemode() == 0o120000,
+                Ok(m) if m.is_file() => crate::oplog::worktree_mismatches(&repo, self.path(), &[(p.clone(), e.id())]).is_empty(),
+                _ => false,
+            };
+            if same {
+                std::fs::remove_file(&full).map_err(io("中止取回失败"))?;
+                remove_empty_parents(self.path(), &full);
+            }
+        }
+        Ok(())
+    }
+
     /// Abort the restore: back to before it, keeping the entry
     pub(crate) fn unstash_abort(&self) -> Result<()> {
-        git_cli::run(self.path(), &["reset", "--merge"], None)?;
-        if let Some(rest) = self.unstash().and_then(|u| u.remainder) {
+        let u = self.unstash();
+        match u.as_ref().and_then(|u| Some((u, u.before.as_ref()?))) {
+            // Only the files the restore touched: `git reset --merge` would also drop everything else that was staged
+            Some((u, b)) => {
+                self.restore_paths(&b.index, &b.worktree, &b.touched)?;
+                self.remove_restored_untracked(&u.id, &b.untracked)?;
+            }
+            None => {
+                git_cli::run(self.path(), &["reset", "--merge"], None)?;
+            }
+        }
+        if let Some(rest) = u.and_then(|u| u.remainder) {
             self.shelf_mark_deleted(rest)?;
         }
         let _ = std::fs::remove_file(self.unstash_file()?);

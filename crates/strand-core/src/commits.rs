@@ -314,10 +314,11 @@ impl Session {
         r
     }
 
-    /// Stopped mid cherry-pick with no conflicted files and nothing to commit (the pick came out empty)
-    fn stopped_empty(&self) -> bool {
+    /// Stopped mid cherry-pick or revert with no conflicted files and nothing to commit (it came out empty)
+    pub(crate) fn stopped_empty(&self) -> bool {
         let Ok(repo) = self.git2() else { return false };
-        if repo.state() != git2::RepositoryState::CherryPick && repo.state() != git2::RepositoryState::CherryPickSequence {
+        use git2::RepositoryState as S;
+        if !matches!(repo.state(), S::CherryPick | S::CherryPickSequence | S::Revert | S::RevertSequence) {
             return false;
         }
         let Ok(idx) = repo.index() else { return false };
