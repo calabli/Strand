@@ -54,8 +54,8 @@ importers:
         specifier: 6.0.0
         version: 6.0.0
       dompurify:
-        specifier: 3.2.6
-        version: 3.2.6
+        specifier: 3.5.2
+        version: 3.5.2
       highlight.js:
         specifier: 11.11.1
         version: 11.11.1
@@ -844,8 +844,8 @@ packages:
     resolution: {integrity: sha512-Btj2BOOO83o3WyH59e8MgXsxEQVcarkUOpEYrubB0urwnN10yQ364rsiByU11nZlqWYZm05i/of7io4mzihBtQ==}
     engines: {node: '>=8'}
 
-  dompurify@3.2.6:
-    resolution: {integrity: sha512-/2GogDQlohXPZe6D6NOgQvXLPSYBqIWMnZ8zzOhn09REE4eyAzb+Hed3jhoM9OkuaJ8P6ZGTTVWQKAi8ieIzfQ==}
+  dompurify@3.5.2:
+    resolution: {integrity: sha512-RvrJuC66vrhoj+qX7KJCM8b4831WYkav0NakRZhnAT283CIBYTfl87wAkqO6r9OPKJDoaNcMexNQRIDW94azOg==}
 
   electron-to-chromium@1.5.511:
     resolution: {integrity: sha512-QNtMvwPwR+V6o22/rK59BeKI7BQSElZysdRb1jZUEYBMZ1B+5dGm2fVU2u0t0tyteFsu9oVTI41/M37GQpAWcA==}
@@ -2383,7 +2383,7 @@ snapshots:
 
   detect-libc@2.1.2: {}
 
-  dompurify@3.2.6:
+  dompurify@3.5.2:
     optionalDependencies:
       '@types/trusted-types': 2.0.7
 

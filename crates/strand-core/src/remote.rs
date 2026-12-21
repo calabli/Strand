@@ -308,10 +308,11 @@ pub fn pull_with(dir: &Path, mode: PullMode, fetch: bool, cancel: &Cancel, progr
     }
     let before = head_id(dir);
     let ahead = ahead_upstream(dir);
-    // Already fetched, so merge/rebase here is local. Use the upstream's name (e.g. origin/main),
-    // not @{upstream}: otherwise the merge message and "theirs" in conflicts would say origin/HEAD
-    let up_name = upstream(dir).unwrap_or_else(|| "@{upstream}".to_string());
-    let upstream_ref = up_name.as_str();
+    // Already fetched, so merge/rebase here is local. Use the upstream's name, not @{upstream}: otherwise the merge message
+    // and "theirs" in conflicts would say origin/HEAD. The full one, as a tag can be called origin/main too.
+    let full = upstream_ref(dir).unwrap_or_else(|| "@{upstream}".to_string());
+    let up_name = short_ref(&full).to_string();
+    let upstream_ref = full.as_str();
     let args: Vec<&str> = match mode {
         PullMode::Merge => vec!["merge", "--no-edit", "--autostash", upstream_ref],
         PullMode::Rebase => vec!["rebase", "--autostash", upstream_ref],
@@ -390,7 +391,7 @@ pub fn pull_preview(dir: &Path, mode: PullMode) -> Result<PullPreview> {
     let g = |e: git2::Error| CoreError::git("预演拉取失败", e);
     let repo = git2::Repository::open(dir).map_err(g)?;
     let head = repo.head().and_then(|h| h.peel_to_commit()).map_err(g)?;
-    let theirs = repo.revparse_single(&up).and_then(|o| o.peel_to_commit()).map_err(g)?;
+    let theirs = repo.revparse_single("@{upstream}").and_then(|o| o.peel_to_commit()).map_err(g)?;
     let base = repo.find_commit(repo.merge_base(head.id(), theirs.id()).map_err(g)?).map_err(g)?;
 
     match mode {
@@ -400,7 +401,7 @@ pub fn pull_preview(dir: &Path, mode: PullMode) -> Result<PullPreview> {
         }
         PullMode::Rebase => {
             // Same as git rebase: skip merge commits and commits whose changes the remote already has, attaching the rest after the remote commits in order
-            let list = git_cli::run(dir, &["rev-list", "--reverse", "--no-merges", "--right-only", "--cherry-pick", &format!("{up}...HEAD")], None)?;
+            let list = git_cli::run(dir, &["rev-list", "--reverse", "--no-merges", "--right-only", "--cherry-pick", "@{upstream}...HEAD"], None)?;
             let mut cur = theirs.tree().map_err(g)?;
             for id in list.lines() {
                 let c = repo.find_commit(git2::Oid::from_str(id.trim()).map_err(g)?).map_err(g)?;
@@ -512,7 +513,7 @@ fn push_preview_all(dir: &Path, want: Option<&str>) -> Result<PushPreview> {
         (None, None) => def,
     };
     let (target, new_branch, range) = match &up {
-        Some(u) => (u.clone(), false, format!("{u}..HEAD")),
+        Some(u) => (u.clone(), false, "@{upstream}..HEAD".to_string()),
         None => (format!("{remote}/{branch}"), true, String::new()),
     };
     let log_args: Vec<&str> = if new_branch {
@@ -697,7 +698,7 @@ fn push_to(dir: &Path, to: &str, remote: Option<&str>, cancel: &Cancel, progress
     run_net(dir, &["push", "--progress", "--porcelain", &p.remote, &refspec], cancel, progress).map_err(classify_push_error)?;
     if p.new_branch {
         // Pushing by commit id doesn't set an upstream, so add it after a successful push (the remote-tracking branch is already updated by push)
-        let _ = git_cli::run(dir, &["branch", "--set-upstream-to", &format!("{}/{remote_branch}", p.remote), &p.branch], None);
+        let _ = git_cli::run(dir, &["branch", "--set-upstream-to", &format!("refs/remotes/{}/{remote_branch}", p.remote), &p.branch], None);
     }
     Ok(())
 }
@@ -970,11 +971,19 @@ fn current_branch(dir: &Path) -> Result<Option<String>> {
     Ok((!b.is_empty()).then(|| b.to_string()))
 }
 
+/// The current branch's upstream, e.g. `origin/main`. For display: a tag can have the same name, so git gets `@{upstream}`.
 fn upstream(dir: &Path) -> Option<String> {
-    git_cli::run(dir, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], None)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    upstream_ref(dir).map(|full| short_ref(&full).to_string())
+}
+
+/// Its full name, e.g. `refs/remotes/origin/main`
+fn upstream_ref(dir: &Path) -> Option<String> {
+    let full = git_cli::run(dir, &["rev-parse", "--symbolic-full-name", "@{upstream}"], None).ok()?;
+    Some(full.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn short_ref(full: &str) -> &str {
+    full.strip_prefix("refs/remotes/").or_else(|| full.strip_prefix("refs/heads/")).unwrap_or(full)
 }
 
 fn count(dir: &Path, range: &str) -> u32 {

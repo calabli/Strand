@@ -254,7 +254,7 @@ impl Session {
                 if !refs.remotes.iter().any(|r| r.name == up) {
                     return Err(CoreError::new(ErrorCode::NotFound, format!("远程分支 {up} 不存在，先抓取一下")));
                 }
-                self.git(&["branch", &format!("--set-upstream-to={up}"), branch])
+                self.git(&["branch", &format!("--set-upstream-to=refs/remotes/{up}"), branch])
             }
             None => {
                 if refs.branches.iter().any(|b| b.name == branch && b.upstream.is_none()) {
@@ -558,7 +558,7 @@ impl Session {
         if exists {
             self.branch_switch(&local, false)?;
         } else {
-            self.git(&["switch", "--create", &local, "--track", remote_branch])
+            self.git(&["switch", "--create", &local, "--track", &format!("refs/remotes/{remote_branch}")])
                 .map_err(|e| worktree_conflict(e, remote_branch))?;
         }
         Ok(local)

@@ -675,3 +675,53 @@ fn a_tag_with_the_same_name_does_not_hide_the_branch() {
     s.worktree_add(wt.to_str().unwrap(), "next", true, Some("rel")).unwrap();
     assert!(wt.join("r.txt").exists());
 }
+
+/// A tag called `origin/main` must not be taken for the remote branch
+#[test]
+fn a_tag_named_like_the_remote_branch_does_not_replace_it() {
+    let r = with_remote();
+    let (p, o) = (r.me.path(), r.other.path());
+    let push = || remote::push(p, &PushOptions::default(), &Cancel::default(), &|_| {});
+    let subject = |b: &str| git(r.bare.path(), &["log", "-1", "--format=%s", b]);
+    git(p, &["tag", "origin/main"]);
+    write(p, "a.txt", "2\n");
+    commit(p, "two");
+    git(p, &["push", "-q"]);
+    // A branch with another name than its upstream
+    git(p, &["switch", "-q", "-c", "work"]);
+    let s = Session::open(p).unwrap();
+    s.branch_set_upstream("work", Some("origin/main")).unwrap();
+    write(p, "a.txt", "3\n");
+    commit(p, "three");
+    let q = remote::push_preview(p, None).unwrap();
+    assert_eq!((q.target.as_str(), q.new_branch, q.commits.len()), ("origin/main", false, 1));
+    push().unwrap();
+    assert_eq!(subject("main"), "three");
+    assert_eq!(git(r.bare.path(), &["branch", "--list", "work"]), "");
+    // The pull preview compares with the branch
+    git(o, &["pull", "-q"]);
+    write(o, "a.txt", "theirs\n");
+    commit(o, "theirs");
+    git(o, &["push", "-q"]);
+    write(p, "a.txt", "mine\n");
+    commit(p, "mine");
+    remote::fetch(p, &Cancel::default(), &|_| {}).unwrap();
+    for mode in [remote::PullMode::Merge, remote::PullMode::Rebase] {
+        let q = remote::pull_preview(p, mode).unwrap();
+        assert_eq!((q.upstream.as_str(), q.incoming, q.ahead, q.conflicts.len()), ("origin/main", 1, 1, 1));
+    }
+    // So does pulling, and the names shown stay short
+    assert_eq!(remote::pull(p, remote::PullMode::Merge, &Cancel::default(), &|_| {}).unwrap_err().code, ErrorCode::Conflicts);
+    let m = Session::open(p).unwrap().merge_session().unwrap().unwrap();
+    assert!(!serde_json::to_string(&m).unwrap().contains("refs/"), "{m:?}");
+    git(p, &["merge", "--abort"]);
+    git(p, &["reset", "-q", "--hard", "HEAD~1"]);
+    let r = remote::pull(p, remote::PullMode::Merge, &Cancel::default(), &|_| {}).unwrap();
+    assert_eq!((r.upstream.as_deref(), read(p, "a.txt")), (Some("origin/main"), b"theirs\n".to_vec()));
+    // Checking out the remote branch tracks the branch
+    git(p, &["branch", "-D", "main"]);
+    let s = Session::open(p).unwrap();
+    s.branch_checkout_remote("origin/main").unwrap();
+    assert_eq!(git(p, &["rev-parse", "--symbolic-full-name", "main@{upstream}"]), "refs/remotes/origin/main");
+    assert_eq!(git(p, &["log", "-1", "--format=%s", "refs/heads/main"]), "theirs");
+}

@@ -12,7 +12,15 @@ use std::time::{Duration, Instant};
 /// Holds a lock until dropped
 #[derive(Debug)]
 pub struct FileLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for FileLock {
+    /// Unlock rather than only close the file: a process being started at this moment (a git command, say) briefly has the
+    /// file open too, and the lock would last until it closes it
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 /// Take the lock on `path` (created if needed) without waiting; `Ok(None)` when someone else holds it
@@ -22,7 +30,7 @@ pub fn try_lock(path: &Path) -> io::Result<Option<FileLock>> {
     }
     let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(FileLock { _file: file })),
+        Ok(()) => Ok(Some(FileLock { file })),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(e)) => Err(e),
     }
@@ -56,6 +64,17 @@ mod tests {
         assert!(try_lock(&f).unwrap().is_none());
         assert!(lock_within(&f, Duration::from_millis(30)).unwrap().is_none());
         drop(first);
+        assert!(try_lock(&f).unwrap().is_some());
+    }
+
+    /// As when a process started meanwhile has inherited the file
+    #[test]
+    fn free_after_drop_even_if_open_elsewhere() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("x.lock");
+        let lock = try_lock(&f).unwrap().expect("free");
+        let _inherited = lock.file.try_clone().unwrap();
+        drop(lock);
         assert!(try_lock(&f).unwrap().is_some());
     }
 

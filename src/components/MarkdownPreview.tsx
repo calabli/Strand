@@ -37,6 +37,8 @@ function loadParser() {
         ALLOWED_ATTR: ["align", "alt", "class", "colspan", "data-md-src", "height", "href", "open", "role", "rowspan", "start", "title", "width"],
         ALLOW_DATA_ATTR: false,
       });
+      // Nothing left after sanitizing
+      if (!fragment) return "";
       const ids = new Set<string>();
       for (const h of Array.from(fragment.querySelectorAll(HEADINGS))) {
         const base = slug(h.textContent ?? "") || "section";
