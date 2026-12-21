@@ -24,7 +24,7 @@ export function branchMenuOps({ r, log, ops, w, ask }: { r: Repository; log: Log
       const head = repo?.head.commit;
       if (!head) return;
       log.setCompareBase(head);
-      void log.locate(name);
+      void log.locate(`refs/heads/${name}`);
     },
     cleanMerged: (into?: string) => {
       const target = into ?? defaultCleanTarget(r.refs?.branches ?? []);

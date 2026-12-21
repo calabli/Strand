@@ -1,5 +1,6 @@
 // Sample data for the browser preview. Only used when running without Tauri.
 
+import { shortRef } from "../components/format";
 import { authorRule } from "./authorRule";
 import type { RebasePlan, CheckKind, CheckRun, ChecksConfig, ChecksInfo, Commit, GitInfo, GraphRow, LogAuthor, LogFilter, LogPage, LogSort, OpInfo, OpKind, OpList, RepoState, Submodule, MergedBranch, Hosting, PullRequest, Checks, Contributions, RepoSize, StatsOptions, Complexity, ComplexityLimits, FunctionInfo, LanguageComplexity } from "./types";
 
@@ -354,7 +355,8 @@ export function oplogRedo(): Promise<Written<OpInfo[]>> {
   return delay({ result: done.map((o) => ({ ...o })), state: { ...state, head: refs.head } });
 }
 export const refsList = () => delay(structuredClone(refs));
-export function logLocate(rev: string, filter: LogFilter = {}, sort: LogSort = "topo") {
+export function logLocate(full: string, filter: LogFilter = {}, sort: LogSort = "topo") {
+  const rev = shortRef(full);
   const b = refs.branches.find((x) => x.name === rev) ?? refs.remotes.find((x) => x.name === rev);
   const t = refs.tags.find((x) => x.name === rev);
   const id = rev === "HEAD" ? H(0) : b?.head ?? t?.at ?? rev;

@@ -92,7 +92,8 @@ impl Session {
                 args.push("--no-track");
             }
             args.push(ps.as_str());
-            if let Some(b) = base.filter(|b| !b.is_empty()) {
+            let start = base.filter(|b| !b.is_empty()).map(|b| self.full_ref(b));
+            if let Some(b) = &start {
                 args.push(b);
             }
             git_cli::run(self.path(), &args, None)

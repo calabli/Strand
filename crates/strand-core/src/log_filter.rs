@@ -354,7 +354,7 @@ fn path_spec(pattern: &str, case_sensitive: bool) -> String {
 fn changes_args(dir: &Path, f: &LogFilter, text: &str) -> Vec<String> {
     let mut a: Vec<String> = vec!["log".into(), "--format=%H".into()];
     match &f.branch {
-        Some(b) => a.push(b.clone()),
+        Some(b) => a.push(crate::branches::full_ref_in(dir, b)),
         None => a.extend(log_roots(dir)),
     }
     a.push(if f.regex { format!("-G{text}") } else { format!("-S{text}") });
@@ -612,11 +612,11 @@ impl Session {
     fn base_rows(&mut self, f: &LogFilter) -> Result<Vec<u32>> {
         let n = self.ids.len();
         let mut rows: Vec<u32> = match &f.branch {
-            Some(b) => self.reachable(b),
+            Some(b) => self.reachable(&self.full_ref(b)),
             None => (0..n as u32).collect(),
         };
         if f.first_parent {
-            let tip = f.branch.as_deref().and_then(|b| self.log_locate(b)).unwrap_or_else(|| self.head_row_or_top());
+            let tip = f.branch.as_deref().and_then(|b| self.log_locate(&self.full_ref(b))).unwrap_or_else(|| self.head_row_or_top());
             let on = self.first_parent_chain(tip);
             rows.retain(|&r| on[r as usize]);
         }

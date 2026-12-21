@@ -9,6 +9,8 @@ export function formatTime(t: number): string {
 }
 
 export const shortId = (id: string) => id.slice(0, 7);
+/** A branch or tag name without its refs/heads/, refs/remotes/ or refs/tags/ */
+export const shortRef = (rev: string) => rev.replace(/^refs\/(heads|remotes|tags)\//, "");
 
 /** Relative time: "3 hours ago" */
 export function relTime(at: number): string {

@@ -647,3 +647,31 @@ fn a_tag_with_the_same_name_does_not_replace_the_branch() {
     s.branch_rebase("rel").unwrap();
     assert_eq!(read(p, "r.txt"), b"r\n");
 }
+
+/// Same for looking at the branch: jumping to it to compare, filtering the log, starting a worktree from it
+#[test]
+fn a_tag_with_the_same_name_does_not_hide_the_branch() {
+    let d = repo();
+    let p = d.path();
+    git(p, &["tag", "rel"]);
+    git(p, &["switch", "-q", "-c", "rel"]);
+    write(p, "r.txt", "needle\n");
+    commit(p, "on rel");
+    git(p, &["switch", "-q", "main"]);
+    let mut s = Session::open(p).unwrap();
+    assert_eq!((s.log_locate("refs/heads/rel"), s.log_locate("refs/tags/rel")), (Some(0), Some(1)));
+    let filter = |v: serde_json::Value| serde_json::from_value::<strand_core::log_filter::LogFilter>(v).unwrap();
+    for f in [serde_json::json!({ "branch": "rel" }), serde_json::json!({ "branch": "rel", "first_parent": true })] {
+        assert_eq!(s.log_query(&filter(f), Default::default(), 0, 10).unwrap().total, 2);
+    }
+    let changes = filter(serde_json::json!({ "branch": "rel", "text": "needle", "search_in": "changes" }));
+    let t = std::time::Instant::now();
+    while s.log_query(&changes, Default::default(), 0, 10).unwrap().total != 1 {
+        assert!(t.elapsed().as_secs() < 20, "the change on the branch isn't found");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let wd = tempfile::tempdir().unwrap();
+    let wt = wd.path().join("w");
+    s.worktree_add(wt.to_str().unwrap(), "next", true, Some("rel")).unwrap();
+    assert!(wt.join("r.txt").exists());
+}

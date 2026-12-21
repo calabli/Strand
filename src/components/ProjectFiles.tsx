@@ -8,7 +8,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { api, errOf } from "../api/commands";
 import type { ProjectSearch, RefsList, SparseState, WorktreeStatus } from "../api/types";
 import { Picker, type PickItem } from "./Picker";
-import { findRegExp } from "./format";
+import { findRegExp, shortRef } from "./format";
 import { Found } from "./inlineDiff";
 import { dirOf, FileTree, StatusBadge, TypeIcon } from "./FileRow";
 import { t, tr } from "../i18n";
@@ -230,9 +230,10 @@ function ContentSearch({ refs, reloadKey, onOpen }: { refs: RefsList | null; rel
 
 
   const revItems: PickItem[] = [
-    ...(refs?.branches ?? []).map((b) => ({ key: b.name, label: b.name, sub: b.is_current ? t("当前") : undefined })),
-    ...(refs?.remotes ?? []).map((r) => ({ key: r.name, label: r.name })),
-    ...(refs?.tags ?? []).map((g) => ({ key: g.name, label: g.name, sub: t("标签") })),
+    // Full names: a branch and a tag can share a short one
+    ...(refs?.branches ?? []).map((b) => ({ key: `refs/heads/${b.name}`, label: b.name, sub: b.is_current ? t("当前") : undefined })),
+    ...(refs?.remotes ?? []).map((r) => ({ key: `refs/remotes/${r.name}`, label: r.name })),
+    ...(refs?.tags ?? []).map((g) => ({ key: `refs/tags/${g.name}`, label: g.name, sub: t("标签") })),
   ];
 
   const d = res.data;
@@ -268,7 +269,7 @@ function ContentSearch({ refs, reloadKey, onOpen }: { refs: RefsList | null; rel
             setPick({ x: r.left, y: r.bottom + 4 });
           }}
         >
-          {rev ?? t("工作区")} ▾
+          {rev ? shortRef(rev) : t("工作区")} ▾
         </button>
         <span className="grow" />
         {res.loading ? t("正在搜…") : d ? t("{0} 个文件 · {1} 处", d.files.length, d.total) + (d.truncated ? t("（只列出前 {0} 处）", d.total) : "") : ""}

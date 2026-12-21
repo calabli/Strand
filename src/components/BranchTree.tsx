@@ -433,9 +433,9 @@ export function BranchTree({ refs, ops, favs, toggleFav, merging, picked, onPick
             <div
               key={tg.name}
               className="trow"
-              onClick={() => onLocate(tg.name)}
+              onClick={() => onLocate(`refs/tags/${tg.name}`)}
               tabIndex={0}
-              onKeyDown={rowKeys(() => onLocate(tg.name), () => tagMenu(tg))}
+              onKeyDown={rowKeys(() => onLocate(`refs/tags/${tg.name}`), () => tagMenu(tg))}
               onContextMenu={(e) => {
                 e.preventDefault();
                 onMenu(e.clientX, e.clientY, tagMenu(tg));

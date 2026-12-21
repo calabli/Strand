@@ -301,7 +301,7 @@ impl Session {
         Ok(RepoState { path: self.path.display().to_string(), name, head, state, bisecting, lfs, submodules })
     }
 
-    /// The row of a commit (full hash, hash prefix, branch name or tag name) in the log, for jumping and locating.
+    /// The row of a commit (full hash, hash prefix, branch name or tag name; full ref names tell a branch from a tag of the same name) in the log, for jumping and locating.
     pub fn log_locate(&self, rev: &str) -> Option<usize> {
         let repo = self.repo.to_thread_local();
         let id = repo.rev_parse_single(rev).ok()?.object().ok()?.peel_to_commit().ok()?.id;

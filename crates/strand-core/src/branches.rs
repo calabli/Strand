@@ -6,6 +6,16 @@ use crate::error::{CoreError, ErrorCode, Result};
 use crate::model::{Branch, MergeMode, MergeResult, MergedBranch, RebaseOutcome, RebasePlan, RefsList, RemoteBranch, RepoMode, Tag};
 use crate::{git_cli, Session};
 
+/// [`Session::full_ref`] for code that runs without a session
+pub(crate) fn full_ref_in(dir: &std::path::Path, name: &str) -> String {
+    let repo = git2::Repository::open(dir).ok();
+    ["refs/heads/", "refs/remotes/"]
+        .iter()
+        .map(|p| format!("{p}{name}"))
+        .find(|full| repo.as_ref().is_some_and(|r| r.find_reference(full).is_ok()))
+        .unwrap_or_else(|| name.to_string())
+}
+
 impl Session {
     /// Local branches, remote branches, tags and HEAD.
     pub fn refs_list(&self) -> Result<RefsList> {
@@ -147,12 +157,7 @@ impl Session {
     /// The full ref name of a local or remote branch given by its short name; anything else is returned as it is.
     /// For a short name git itself prefers a tag over a branch.
     pub(crate) fn full_ref(&self, name: &str) -> String {
-        let repo = self.git2().ok();
-        ["refs/heads/", "refs/remotes/"]
-            .iter()
-            .map(|p| format!("{p}{name}"))
-            .find(|full| repo.as_ref().is_some_and(|r| r.find_reference(full).is_ok()))
-            .unwrap_or_else(|| name.to_string())
+        full_ref_in(self.path(), name)
     }
 
     /// Switch branches. Returns `WORKTREE_CONFLICT` when worktree changes would be overwritten, with the conflicting files in `detail.files`;

@@ -23,7 +23,7 @@ import { useNavClicks } from "./navClicks";
 import { FileEditor } from "./EditFile";
 import { StatusBadge } from "./FileRow";
 import { Splitter, sizeVars } from "./Splitter";
-import { findRegExp, formatTime, relTime, shortId } from "./format";
+import { findRegExp, formatTime, relTime, shortId, shortRef } from "./format";
 import { Found, indentStyle, indentUnit } from "./inlineDiff";
 import { highlight, textLangOf, type Tok } from "../highlight";
 import { settings, useSettings } from "../settings";
@@ -405,7 +405,7 @@ export function FileView({ path, at, changed, onLocate, showHistory, reloadKey, 
                   </span>
                 </>
               ) : (
-                <span className="dim small">{at?.find ? t("{0} 时的内容（从搜索结果打开）", jump.rev) : t("版本 {0} 的内容", jump.rev.length === 40 ? shortId(jump.rev) : jump.rev)}</span>
+                <span className="dim small">{at?.find ? t("{0} 时的内容（从搜索结果打开）", shortRef(jump.rev)) : t("版本 {0} 的内容", jump.rev.length === 40 ? shortId(jump.rev) : jump.rev)}</span>
               )}
             </div>
           )}
