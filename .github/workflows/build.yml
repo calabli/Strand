@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+    # The website isn't part of the app. Tags aren't affected by this.
+    paths-ignore: ["site/**"]
   pull_request:
   workflow_dispatch:
 
@@ -18,8 +20,31 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # A release pushes main and its tag together. The tag's run does everything, so main's doesn't repeat it: macOS runners
+  # are scarce, and a job that waits too long for one is cancelled, which stops the release.
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    outputs:
+      released: ${{ steps.tag.outputs.released }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: tag
+        env:
+          URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          released=false
+          if [ "$GITHUB_REF" = refs/heads/main ] && [ "$GITHUB_EVENT_NAME" = push ]; then
+            # If the tags can't be read, test as usual
+            tags=$(git ls-remote --tags "$URL" 'v*') || true
+            if grep -q "^$GITHUB_SHA" <<< "$tags"; then released=true; fi
+          fi
+          echo "released=$released" | tee -a "$GITHUB_OUTPUT"
+
   test:
     name: Test (core + frontend)
+    needs: plan
+    if: needs.plan.outputs.released != 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -68,6 +93,8 @@ jobs:
   # with LF, so system config is off here. Line endings are covered by tests that set core.autocrlf in their repository.
   test-windows:
     name: Test (core, Windows)
+    needs: plan
+    if: needs.plan.outputs.released != 'true'
     runs-on: windows-latest
     env:
       GIT_CONFIG_NOSYSTEM: "1"

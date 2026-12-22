@@ -1,0 +1,42 @@
+name: Audit
+
+# Known vulnerabilities in the dependencies. Apart from the build, so that a newly published one doesn't stop a release;
+# a failed scheduled run is mailed by GitHub.
+on:
+  push:
+    branches: [main]
+    paths: ["Cargo.lock", "pnpm-lock.yaml", ".github/workflows/audit.yml"]
+  pull_request:
+    paths: ["Cargo.lock", "pnpm-lock.yaml", ".github/workflows/audit.yml"]
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      # Fails for vulnerabilities; crates that are only unmaintained are listed as warnings
+      - run: cargo audit
+
+  web:
+    name: Frontend dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11
+      - run: pnpm audit

@@ -131,11 +131,13 @@ Output goes to `target/release/bundle/`; the plain executable is `target/release
 
 ### Continuous integration
 
-`.github/workflows/build.yml` runs on pushes, pull requests, tags and manual dispatch:
+`.github/workflows/build.yml` runs on pushes (except ones that only change `site/`), pull requests, tags and manual dispatch. A commit on `main` that has a version tag is only tested in the tag's run:
 
 - **Test**: core tests and a frontend type check on macOS.
 - **Build (macOS arm64)**: builds the Apple silicon `.app` and `.dmg` on `macos-latest` (Apple silicon).
 - **Build (Windows x64)**: builds the NSIS installer, the MSI and the portable exe on `windows-latest`.
+
+`.github/workflows/audit.yml` checks the Rust and frontend dependencies for known vulnerabilities, weekly and when a lock file changes. It doesn't block releases.
 
 Installer artifacts are uploaded for tag builds and manually triggered builds. Pushing a version tag also creates a GitHub Release with the installers and notes for the changes since the previous tag.
 
