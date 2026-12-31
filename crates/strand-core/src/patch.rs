@@ -111,12 +111,12 @@ impl Session {
                     }
                 };
             }
-            let before = self.before_restore()?;
+            let before = self.before_restore();
             match git_cli::run(self.path(), &["apply", "--3way", "--binary", &f], None) {
                 Ok(_) => Ok(0),
                 Err(err) => {
                     if self.index_has_conflicts() {
-                        self.stopped_restore(Unstash { source: UnstashSource::Patch, id: String::new(), label: "补丁".into(), drop: false, remainder: None, before: None }, &before)?;
+                        self.stopped_restore(Unstash { source: UnstashSource::Patch, id: String::new(), label: "补丁".into(), drop: false, remainder: None, before: None }, before)?;
                         return Err(CoreError::new(ErrorCode::Conflicts, "补丁和现在的代码有冲突，请逐个处理"));
                     }
                     Err(overwrite_error(err))
@@ -169,13 +169,13 @@ impl Session {
                 return Err(CoreError::new(ErrorCode::NothingSelected, "这几个文件在这个提交里没有改动"));
             }
             refresh_index(dir);
-            let before = self.before_restore()?;
+            let before = self.before_restore();
             match git_cli::run(dir, &["apply", "--3way", "--binary", &fs], None) {
                 Ok(_) => Ok(()),
                 Err(err) => {
                     if self.index_has_conflicts() {
                         let label = if revert { "还原的改动" } else { "拣选的改动" };
-                        self.stopped_restore(Unstash { source: UnstashSource::Patch, id: String::new(), label: label.into(), drop: false, remainder: None, before: None }, &before)?;
+                        self.stopped_restore(Unstash { source: UnstashSource::Patch, id: String::new(), label: label.into(), drop: false, remainder: None, before: None }, before)?;
                         return Err(CoreError::new(ErrorCode::Conflicts, "这些改动和现在的代码有冲突，请逐个处理"));
                     }
                     let stderr = err.detail.as_ref().and_then(|d| d.get("stderr")).and_then(|v| v.as_str()).unwrap_or("").to_string();

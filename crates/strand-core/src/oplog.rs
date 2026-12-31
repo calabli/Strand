@@ -214,7 +214,13 @@ pub struct OpLog {
     stamp: Option<(std::time::SystemTime, u64)>,
     /// The redo list: each item is the entries touched by one undo (undoing several steps at once is one item), in undo order
     redo: Vec<Vec<u64>>,
+    /// A merge was finished but its entry couldn't be written (the log was locked, the disk full): its start is still in
+    /// `pending`, and the next operation tries again
+    unlogged: bool,
 }
+
+/// How long to wait for another window that is writing the log
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 200 } else { 10_000 });
 
 fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
@@ -265,7 +271,7 @@ impl Session {
     /// is done, and don't call this again meanwhile.
     fn oplog_begin(&mut self) -> Result<Option<crate::file_lock::FileLock>> {
         let dir = self.oplog_dir()?;
-        let lock = match crate::file_lock::lock_within(&dir.join("oplog.lock"), std::time::Duration::from_secs(10)) {
+        let lock = match crate::file_lock::lock_within(&dir.join("oplog.lock"), LOCK_WAIT) {
             Ok(Some(l)) => Some(l),
             Ok(None) => return Err(CoreError::new(ErrorCode::RepoBusy, "另一个窗口正在写操作日志")),
             // The file system has no locks: carry on without
@@ -294,6 +300,15 @@ impl Session {
     }
 
     fn oplog_save(&mut self) -> Result<()> {
+        let r = self.oplog_write();
+        if r.is_err() {
+            // What's in memory was never saved: go by the file
+            self.oplog.file = None;
+        }
+        r
+    }
+
+    fn oplog_write(&mut self) -> Result<()> {
         let dir = self.oplog_dir()?;
         let f = self.oplog_file()?;
         let data = serde_json::to_vec_pretty(f).map_err(|e| CoreError::git("保存操作日志失败", e))?;
@@ -380,6 +395,7 @@ impl Session {
     /// Run a write operation recorded in the log. When the operation fails but the repository is stopped mid merge or rebase (conflicts), record the snapshot from before it started
     /// and write one entry after conflict resolution finishes ([`Session::op_finish_pending`]).
     pub fn run_op<T>(&mut self, label: &str, kind: OpKind, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<(T, Option<OpInfo>)> {
+        self.log_unlogged();
         let before = match self.snapshot() {
             Ok(b) => b,
             Err(e) => return self.run_unrecorded(label, &e, false, f),
@@ -406,6 +422,7 @@ impl Session {
 
     /// Same as [`Session::run_op`], also recording untracked files and worktrees per `scope` so those can be undone too
     pub fn run_op_scoped<T>(&mut self, label: &str, kind: OpKind, scope: &OpScope, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<(T, Option<OpInfo>)> {
+        self.log_unlogged();
         let before = match self.snapshot_scoped(scope) {
             Ok(b) => b,
             Err(e) => return self.run_unrecorded(label, &e, false, f),
@@ -421,6 +438,7 @@ impl Session {
     /// Same as [`Session::run_op`], then re-read the log (the UI needs to refresh). The after snapshot and the re-read run at the same time,
     /// saving one of their durations (spec §15). The log is re-read whether or not the operation succeeds.
     pub fn run_op_reload<T>(&mut self, label: &str, kind: OpKind, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<(T, Option<OpInfo>)> {
+        self.log_unlogged();
         let before = match self.snapshot() {
             Ok(b) => b,
             Err(e) => return self.run_unrecorded(label, &e, true, f),
@@ -512,13 +530,25 @@ impl Session {
             return Ok(None);
         }
         let Some(p) = self.oplog_file()?.pending.clone() else { return Ok(None) };
+        self.oplog.unlogged = true;
         let after = self.snapshot_scoped(&p.scope)?;
-        self.clear_pending()?;
         if after == p.before {
+            self.clear_pending()?;
+            self.oplog.unlogged = false;
             return Ok(None);
         }
         let label = if p.also.is_empty() { p.label } else { format!("{}（含冲突期间的：{}）", p.label, p.also.join("、")) };
-        self.op_push(&label, p.kind, p.before, after, true).map(Some)
+        // The recorded start goes in the same save that adds the entry: if that fails, it's still there
+        let op = self.op_push_with(&label, p.kind, p.before, after, true, true)?;
+        self.oplog.unlogged = false;
+        Ok(Some(op))
+    }
+
+    /// Write the entry of a finished merge that couldn't be written then
+    fn log_unlogged(&mut self) {
+        if self.oplog.unlogged {
+            let _ = self.op_finish_pending();
+        }
     }
 
     /// The merge or rebase was aborted: the repository is back to before it started; no entry
@@ -616,6 +646,11 @@ impl Session {
     }
 
     fn op_push(&mut self, label: &str, kind: OpKind, before: Snapshot, after: Snapshot, undoable: bool) -> Result<OpInfo> {
+        self.op_push_with(label, kind, before, after, undoable, false)
+    }
+
+    /// [`Self::op_push`]; with `ends_pending`, the entry is the stopped operation in `pending`, which is cleared in the same save
+    fn op_push_with(&mut self, label: &str, kind: OpKind, before: Snapshot, after: Snapshot, undoable: bool, ends_pending: bool) -> Result<OpInfo> {
         let keys: BTreeSet<&String> = before.refs.keys().chain(after.refs.keys()).collect();
         let changed: Vec<String> = keys.into_iter().filter(|k| before.refs.get(*k) != after.refs.get(*k)).cloned().collect();
         // Settings only go away or move with the branch itself; a branch that just moved keeps its own
@@ -653,6 +688,9 @@ impl Session {
         f.entries.retain(|e| !e.undone);
         f.next_id = next_id;
         f.entries.push(entry);
+        if ends_pending {
+            f.pending = None;
+        }
         // Prune old entries
         let cutoff = now() - MAX_AGE_SECS;
         let mut pruned = dropped;
@@ -834,6 +872,7 @@ impl Session {
         if self.state()?.state != RepoMode::Normal {
             return Err(CoreError::new(ErrorCode::MergeInProgress, "合并或变基还没完成，先完成或中止"));
         }
+        self.log_unlogged();
         let f = self.oplog_file()?;
         let live: Vec<&Entry> = f.entries.iter().rev().filter(|e| !e.undone).collect();
         let steps: Vec<u64> = match to {
@@ -910,6 +949,8 @@ impl Session {
 
     /// Undo one entry (restore before) or redo it (restore after)
     fn restore(&mut self, id: u64, undo: bool) -> Result<OpInfo> {
+        // Held until the log is saved: when another window has it, nothing may have changed yet
+        let _lock = self.oplog_begin()?;
         let e = self.oplog_file()?.entries.iter().find(|e| e.id == id).cloned().ok_or_else(|| CoreError::new(ErrorCode::NotFound, "这一步已经不在时间线里"))?;
         crate::console::note(&format!("{}：{}", if undo { "撤销" } else { "重做" }, e.label));
         let (from, to) = if undo { (&e.after, &e.before) } else { (&e.before, &e.after) };
@@ -943,7 +984,6 @@ impl Session {
                 if undo {
                     // This entry and earlier ones can no longer be undone automatically
                     let why = "仓库在别处被修改过".to_string();
-                    let _lock = self.oplog_begin()?;
                     for x in self.oplog_file()?.entries.iter_mut().filter(|x| x.id <= id) {
                         x.undoable = false;
                         x.reason = Some(why.clone());
@@ -978,12 +1018,11 @@ impl Session {
             Some(t) => Some(restore_conflict(&repo, t)?),
             None => None,
         };
-        let _lock = self.oplog_begin()?;
         let f = self.oplog_file()?;
         if let Some(p) = pending {
             f.pending = p;
         }
-        // Another window may have dropped the entry meanwhile; the repository is restored all the same
+        // Where files can't be locked, another window may have dropped the entry meanwhile; the repository is restored all the same
         let op = match f.entries.iter_mut().find(|x| x.id == id) {
             Some(x) => {
                 x.undone = undo;
@@ -1707,4 +1746,43 @@ fn write_file(path: &Path, data: &[u8], mode: u32) -> Result<()> {
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(p: &Path, args: &[&str]) -> String {
+        let o = std::process::Command::new("git").args(args).current_dir(p).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    /// Another window has the log: undo and redo change nothing, and work once it's free
+    #[test]
+    fn undo_and_redo_wait_for_the_log_before_changing_anything() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        git(p, &["init", "-q", "-b", "main"]);
+        for (k, v) in [("user.name", "a"), ("user.email", "a@b.c"), ("commit.gpgsign", "false")] {
+            git(p, &["config", k, v]);
+        }
+        git(p, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let mut s = Session::open(p).unwrap();
+        s.run_op("tag", OpKind::Tag, |s| s.tag_create("t", "HEAD", None, false)).unwrap();
+        let lock = || crate::file_lock::try_lock(&p.join(".git/strand/oplog.lock")).unwrap().expect("free");
+
+        let held = lock();
+        assert_eq!(s.oplog_undo(None, false).unwrap_err().code, ErrorCode::RepoBusy);
+        assert_eq!(git(p, &["tag"]), "t");
+        drop(held);
+        assert!(s.oplog_undo(None, false).unwrap()[0].undone);
+        assert_eq!(git(p, &["tag"]), "");
+
+        let held = lock();
+        assert_eq!(s.oplog_redo().unwrap_err().code, ErrorCode::RepoBusy);
+        assert_eq!(git(p, &["tag"]), "");
+        drop(held);
+        s.oplog_redo().unwrap();
+        assert_eq!(git(p, &["tag"]), "t");
+    }
 }

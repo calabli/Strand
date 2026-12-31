@@ -16,6 +16,32 @@ pub(crate) fn full_ref_in(dir: &std::path::Path, name: &str) -> String {
         .unwrap_or_else(|| name.to_string())
 }
 
+/// How to name the branch `full` (a full ref) to `git merge`, and the message to give it. Git writes the name it is given
+/// into the message and the conflict markers, so that's the short one with git's own message, unless the short name
+/// means something else (a tag with the same name): then the full name, with the message git would have written for the branch.
+pub(crate) fn merge_source(dir: &std::path::Path, full: &str) -> (String, Option<String>) {
+    let (kind, short) = if let Some(b) = full.strip_prefix("refs/heads/") {
+        ("branch", b)
+    } else if let Some(b) = full.strip_prefix("refs/remotes/") {
+        ("remote-tracking branch", b)
+    } else {
+        return (full.to_string(), None);
+    };
+    let Ok(repo) = git2::Repository::open(dir) else { return (full.to_string(), None) };
+    if repo.resolve_reference_from_short_name(short).is_ok_and(|r| r.name().is_ok_and(|n| n == full)) {
+        return (short.to_string(), None);
+    }
+    // No log of the merged commits: `git merge` adds that itself when merge.log is on
+    let message = repo
+        .refname_to_id(full)
+        .ok()
+        .and_then(|id| git_cli::run(dir, &["fmt-merge-msg", "--no-log"], Some(&format!("{id}\t\t{kind} '{short}' of .\n"))).ok())
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| format!("Merge {kind} '{short}'"));
+    (full.to_string(), Some(message))
+}
+
 impl Session {
     /// Local branches, remote branches, tags and HEAD.
     pub fn refs_list(&self) -> Result<RefsList> {
@@ -379,12 +405,17 @@ impl Session {
             let marker = serde_json::json!({ "head": head, "merge_head": src.to_string(), "message": message.trim_end() });
             std::fs::write(self.squash_file()?, marker.to_string()).map_err(|e| CoreError::git("保存合并说明失败", e))?;
         }
-        let args: &[&str] = match mode {
-            MergeMode::Auto => &["merge", "--no-edit", &rev],
-            MergeMode::NoFf => &["merge", "--no-ff", "--no-edit", &rev],
-            MergeMode::Squash => &["merge", "--no-ff", "--no-commit", &rev],
+        let (from, title) = merge_source(self.path(), &rev);
+        let mut args = match mode {
+            MergeMode::Auto => vec!["merge", "--no-edit"],
+            MergeMode::NoFf => vec!["merge", "--no-ff", "--no-edit"],
+            MergeMode::Squash => vec!["merge", "--no-ff", "--no-commit"],
         };
-        match self.git(args) {
+        if let Some(t) = &title {
+            args.extend(["-m", t]);
+        }
+        args.push(&from);
+        match self.git(&args) {
             Ok(()) if squash => self.squash_commit().map(|made| if made { MergeResult::Squashed } else { MergeResult::UpToDate }),
             Ok(()) => Ok(MergeResult::Merged),
             Err(e) => {

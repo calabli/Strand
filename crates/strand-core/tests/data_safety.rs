@@ -725,3 +725,133 @@ fn a_tag_named_like_the_remote_branch_does_not_replace_it() {
     assert_eq!(git(p, &["rev-parse", "--symbolic-full-name", "main@{upstream}"]), "refs/remotes/origin/main");
     assert_eq!(git(p, &["log", "-1", "--format=%s", "refs/heads/main"]), "theirs");
 }
+
+/// The title is git's own, also when a tag has the branch's name and the full ref has to be used
+#[test]
+fn merge_titles_use_short_names() {
+    let title = |p: &Path| git(p, &["log", "-1", "--format=%s"]);
+    for tagged in [false, true] {
+        let d = repo();
+        let p = d.path();
+        if tagged {
+            git(p, &["tag", "o"]);
+        }
+        git(p, &["switch", "-q", "-c", "o"]);
+        write(p, "o.txt", "o\n");
+        commit(p, "o");
+        git(p, &["switch", "-q", "main"]);
+        write(p, "m.txt", "m\n");
+        commit(p, "m");
+        git(p, &["switch", "-q", "-c", "work"]);
+        Session::open(p).unwrap().branch_merge("o").unwrap();
+        assert_eq!(title(p), "Merge branch 'o' into work", "tagged {tagged}");
+        assert!(p.join("o.txt").exists());
+
+        let r = with_remote();
+        let (p, o) = (r.me.path(), r.other.path());
+        if tagged {
+            git(p, &["tag", "origin/main"]);
+        }
+        write(o, "o.txt", "o\n");
+        commit(o, "o");
+        git(o, &["push", "-q"]);
+        write(p, "m.txt", "m\n");
+        commit(p, "m");
+        remote::pull(p, remote::PullMode::Merge, &Cancel::default(), &|_| {}).unwrap();
+        assert_eq!(title(p), "Merge remote-tracking branch 'origin/main'", "tagged {tagged}");
+        assert!(p.join("o.txt").exists());
+    }
+}
+
+/// Files committed after the stash leave with the checkout, so they aren't in the way
+#[test]
+fn branch_from_a_stash_whose_new_file_was_committed_since() {
+    let d = repo();
+    let p = d.path();
+    let s = Session::open(p).unwrap();
+    write(p, "n.txt", "stashed\n");
+    write(p, "n2.txt", "2\n");
+    s.stash_push(Some("x"), true).unwrap();
+    write(p, "n.txt", "committed\n");
+    commit(p, "n");
+    // One that stays is still refused before anything changes
+    write(p, "n2.txt", "mine\n");
+    let e = s.stash_branch(0, "nb").unwrap_err();
+    assert_eq!(e.detail.unwrap()["files"], serde_json::json!(["n2.txt"]));
+    assert_eq!(git(p, &["branch", "--show-current"]), "main");
+    std::fs::remove_file(p.join("n2.txt")).unwrap();
+    s.stash_branch(0, "nb").unwrap();
+    assert_eq!(git(p, &["branch", "--show-current"]), "nb");
+    assert_eq!((read(p, "n.txt"), read(p, "n2.txt")), (b"stashed\n".to_vec(), b"2\n".to_vec()));
+    assert!(s.stash_list().unwrap().is_empty());
+}
+
+/// The entry of a finished merge can't be written: its start isn't lost, and the next operation writes it
+#[test]
+fn a_finished_merge_is_logged_later_when_the_log_cannot_be_written() {
+    let d = repo();
+    let p = d.path();
+    diverge(p, "a.txt", "m\n", "o\n", "o");
+    let start = git(p, &["rev-parse", "HEAD"]);
+    let mut s = Session::open(p).unwrap();
+    s.run_op("merge", OpKind::Merge, |s| s.branch_merge("o")).unwrap_err();
+    s.merge_take_file("a.txt", Side::Theirs).unwrap();
+    assert!(s.merge_finish().unwrap().done);
+    // Git's lock on the ref that keeps the entry's objects
+    let block = p.join(".git/refs/strand/ops/1.lock");
+    write(p, ".git/refs/strand/ops/1.lock", "");
+    s.op_finish_pending().unwrap_err();
+    let log: serde_json::Value = serde_json::from_slice(&read(p, ".git/strand/oplog.json")).unwrap();
+    assert_eq!(log["pending"]["label"], "merge");
+    std::fs::remove_file(block).unwrap();
+    s.run_op("tag", OpKind::Tag, |s| s.tag_create("t", "HEAD", None, false)).unwrap();
+    let labels: Vec<_> = s.oplog_list(10).unwrap().entries.into_iter().map(|e| e.label).collect();
+    assert_eq!(labels, ["tag", "merge"]);
+    s.oplog_undo(None, false).unwrap();
+    s.oplog_undo(None, false).unwrap();
+    assert_eq!(git(p, &["rev-parse", "HEAD"]), start);
+}
+
+#[test]
+fn shelving_files_outside_the_sparse_checkout() {
+    let d = repo();
+    let p = d.path();
+    write(p, "in/f", "1\n");
+    write(p, "out/f", "1\n");
+    commit(p, "dirs");
+    git(p, &["sparse-checkout", "set", "in"]);
+    write(p, "in/f", "2\n");
+    write(p, "out/f", "2\n");
+    write(p, "out/new", "new\n");
+    let s = Session::open(p).unwrap();
+    assert!(s.patch_worktree(&pick(&["out/f"])).unwrap().contains("+2"));
+    let e = s.shelf_save("x", &paths(&["in/f", "out/f", "out/new"])).unwrap();
+    assert_eq!(git(p, &["status", "--short"]), "");
+    s.shelf_restore(e.id).unwrap();
+    assert_eq!((read(p, "in/f"), read(p, "out/f"), read(p, "out/new")), (b"2\n".to_vec(), b"2\n".to_vec(), b"new\n".to_vec()));
+}
+
+/// A changed file no other program may read keeps snapshots from being taken, but not other files from being restored
+#[cfg(windows)]
+#[test]
+fn restoring_works_while_another_file_is_locked() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let d = repo();
+    let p = d.path();
+    let mut s = Session::open(p).unwrap();
+    write(p, "a.txt", "stashed\n");
+    s.stash_push(Some("x"), false).unwrap();
+    write(p, "a.txt", "shelved\n");
+    let e = s.shelf_save("x", &paths(&["a.txt"])).unwrap();
+    write(p, "b.txt", "changed and locked\n");
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(p.join("b.txt")).unwrap();
+    assert!(s.snapshot().is_err());
+    let (_, op) = s.run_op("pop", OpKind::Stash, |s| s.stash_apply(0, true)).unwrap();
+    assert!(op.is_none());
+    assert_eq!(read(p, "a.txt"), b"stashed\n");
+    git(p, &["checkout", "-q", "--", "a.txt"]);
+    s.shelf_restore(e.id).unwrap();
+    assert_eq!(read(p, "a.txt"), b"shelved\n");
+    drop(held);
+    assert_eq!(read(p, "b.txt"), b"changed and locked\n");
+}

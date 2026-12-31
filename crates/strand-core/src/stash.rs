@@ -160,7 +160,14 @@ impl Session {
         self.require_clean_state()?;
         self.check_branch_name(name)?;
         let e = self.stash_at(index)?;
-        self.check_stash_untracked(&e)?;
+        // Git first checks out the commit the stash was made on: files committed since then are gone by the time it restores
+        let repo = self.git2()?;
+        let head = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
+        let base = git2::Oid::from_str(&e.id).and_then(|id| repo.find_commit(id)?.parent(0)?.tree()).ok();
+        let is_file = |t: &Option<git2::Tree>, p: &str| {
+            t.as_ref().and_then(|t| t.get_path(std::path::Path::new(p)).ok()).is_some_and(|x| x.kind() == Some(git2::ObjectType::Blob))
+        };
+        self.check_stash_untracked(&e, |p| base.is_some() && is_file(&head, p) && !is_file(&base, p))?;
         git_cli::run(self.path(), &["stash", "branch", name.trim(), &format!("stash@{{{index}}}")], None).map(|_| ())
     }
 
@@ -193,8 +200,8 @@ impl Session {
     pub fn stash_apply(&self, index: usize, drop: bool) -> Result<()> {
         self.require_clean_state()?;
         let e = self.stash_at(index)?;
-        self.check_stash_untracked(&e)?;
-        let before = self.before_restore()?;
+        self.check_stash_untracked(&e, |_| false)?;
+        let before = self.before_restore();
         let r = git_cli::run(self.path(), &["stash", "apply", &e.id], None);
         match r {
             Ok(_) => {
@@ -205,7 +212,7 @@ impl Session {
             }
             Err(err) => {
                 if self.index_has_conflicts() {
-                    self.stopped_restore(Unstash { source: UnstashSource::Stash, id: e.id.clone(), label: e.message.clone(), drop, remainder: None, before: None }, &before)?;
+                    self.stopped_restore(Unstash { source: UnstashSource::Stash, id: e.id.clone(), label: e.message.clone(), drop, remainder: None, before: None }, before)?;
                     return Err(CoreError::new(ErrorCode::Conflicts, "取回的改动和工作区有冲突，请逐个处理"));
                 }
                 Err(overwrite_error(err))
@@ -214,9 +221,10 @@ impl Session {
     }
 
     /// Git restores the tracked changes of a stash first and only then notices that an untracked file is in the way,
-    /// leaving it half restored: check for those files before starting
-    fn check_stash_untracked(&self, e: &StashEntry) -> Result<()> {
-        let exist: Vec<String> = self.untracked_of(&e.id)?.into_iter().filter(|p| self.path().join(p).symlink_metadata().is_ok()).collect();
+    /// leaving it half restored: check for those files before starting. `leaves` tells which ones will be gone by then.
+    fn check_stash_untracked(&self, e: &StashEntry, leaves: impl Fn(&str) -> bool) -> Result<()> {
+        let exist: Vec<String> =
+            self.untracked_of(&e.id)?.into_iter().filter(|p| self.path().join(p).symlink_metadata().is_ok() && !leaves(p)).collect();
         if exist.is_empty() {
             return Ok(());
         }
@@ -353,7 +361,7 @@ impl Session {
         let patch = self.shelf_dir()?.join(format!("{id}.patch"));
         let p = patch.to_string_lossy().to_string();
         refresh_index(self.path());
-        let before = self.before_restore()?;
+        let before = self.before_restore();
         match git_cli::run(self.path(), &["apply", "--3way", "--binary", &p], None) {
             Ok(_) => {
                 self.unstage_restored_untracked(&entry, None);
@@ -361,7 +369,7 @@ impl Session {
             }
             Err(err) => {
                 if self.index_has_conflicts() {
-                    self.stopped_restore(Unstash { source: UnstashSource::Shelf, id: id.to_string(), label: entry.name, drop: true, remainder: None, before: None }, &before)?;
+                    self.stopped_restore(Unstash { source: UnstashSource::Shelf, id: id.to_string(), label: entry.name, drop: true, remainder: None, before: None }, before)?;
                     return Err(CoreError::new(ErrorCode::Conflicts, "取回的改动和工作区有冲突，请逐个处理"));
                 }
                 Err(overwrite_error(err))
@@ -389,7 +397,7 @@ impl Session {
         }
         let dir = self.shelf_dir()?;
         refresh_index(self.path());
-        let before = self.before_restore()?;
+        let before = self.before_restore();
         // Save the rest as a new entry first: if it can't be written, change nothing
         let rest_id = self.shelf_add_rest(&entry, &keep)?;
 
@@ -406,7 +414,7 @@ impl Session {
             }
             Err(err) => {
                 if self.index_has_conflicts() {
-                    self.stopped_restore(Unstash { source: UnstashSource::Shelf, id: id.to_string(), label: entry.name, drop: true, remainder: Some(rest_id), before: None }, &before)?;
+                    self.stopped_restore(Unstash { source: UnstashSource::Shelf, id: id.to_string(), label: entry.name, drop: true, remainder: Some(rest_id), before: None }, before)?;
                     return Err(CoreError::new(ErrorCode::Conflicts, "取回的改动和工作区有冲突，请逐个处理"));
                 }
                 // Nothing was restored: remove the entry just saved, leaving the original
@@ -627,18 +635,21 @@ impl Session {
         Ok(self.strand_dir()?.join("unstash.json"))
     }
 
-    /// Remember the index and worktree before a restore, for [`Session::stopped_restore`]
-    pub(crate) fn before_restore(&self) -> Result<BeforeRestore> {
-        let s = self.snapshot()?;
-        Ok(BeforeRestore { index: s.index.unwrap_or_default(), worktree: s.worktree.unwrap_or_default(), ..Default::default() })
+    /// Remember the index and worktree before a restore, for [`Session::stopped_restore`]. None when they can't be read
+    /// (e.g. a changed file is locked by another program): restore all the same, as [`Session::run_op`] does without a snapshot.
+    pub(crate) fn before_restore(&self) -> Option<BeforeRestore> {
+        let s = self.snapshot().ok()?;
+        Some(BeforeRestore { index: s.index?, worktree: s.worktree?, ..Default::default() })
     }
 
     /// A restore stopped in conflicts: record what is being restored and what it changed, so it can be finished or aborted
-    pub(crate) fn stopped_restore(&self, mut u: Unstash, before: &BeforeRestore) -> Result<()> {
+    pub(crate) fn stopped_restore(&self, mut u: Unstash, before: Option<BeforeRestore>) -> Result<()> {
         let untracked = if u.source == UnstashSource::Stash { self.untracked_of(&u.id).unwrap_or_default() } else { Vec::new() };
-        // Without the list of touched files (the worktree couldn't be read) aborting falls back to `git reset --merge`
-        if let Ok(touched) = self.touched_since(&before.worktree) {
-            u.before = Some(BeforeRestore { touched, untracked, ..before.clone() });
+        // Without these (the worktree couldn't be read) aborting falls back to `git reset --merge`
+        if let Some(before) = before
+            && let Ok(touched) = self.touched_since(&before.worktree)
+        {
+            u.before = Some(BeforeRestore { touched, untracked, ..before });
         }
         self.set_unstash(&u)
     }

@@ -169,7 +169,8 @@ impl Session {
     /// The worktree's changes to these paths relative to HEAD, as a patch `git apply` can read back exactly: built the same
     /// way whatever the user's diff settings are, and as bytes, since files may not be UTF-8. The paths are staged in a
     /// scratch index (the real one is untouched), so any number of them works. Paths git doesn't track are left out
-    /// unless `untracked`.
+    /// unless `untracked`. Files outside a sparse checkout that are on disk all the same count too: `git add` would refuse
+    /// them, and its `--sparse` is newer than the oldest Git supported, so sparse checkout is off for that one command.
     pub(crate) fn changes_patch(&self, paths: &[&str], untracked: bool) -> Result<Vec<u8>> {
         let repo = self.git2()?;
         let head = head_tree(&repo);
@@ -187,7 +188,7 @@ impl Session {
         let tmp_str = tmp.to_string_lossy().into_owned();
         let env = [("GIT_INDEX_FILE", tmp_str.as_str())];
         let r = git_cli::run_env(self.path(), &["read-tree", "HEAD"], None, &env)
-            .and_then(|_| git_cli::run_paths(self.path(), &["-c", "core.safecrlf=false", "add", "-A", "-f"], &paths, &env))
+            .and_then(|_| git_cli::run_paths(self.path(), &["-c", "core.safecrlf=false", "-c", "core.sparseCheckout=false", "add", "-A", "-f"], &paths, &env))
             .and_then(|_| {
                 let args = ["diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/", "HEAD"];
                 git_cli::run_raw(self.path(), &args, None, &env)

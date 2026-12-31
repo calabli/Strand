@@ -313,8 +313,16 @@ pub fn pull_with(dir: &Path, mode: PullMode, fetch: bool, cancel: &Cancel, progr
     let full = upstream_ref(dir).unwrap_or_else(|| "@{upstream}".to_string());
     let up_name = short_ref(&full).to_string();
     let upstream_ref = full.as_str();
+    let (from, title) = crate::branches::merge_source(dir, upstream_ref);
     let args: Vec<&str> = match mode {
-        PullMode::Merge => vec!["merge", "--no-edit", "--autostash", upstream_ref],
+        PullMode::Merge => {
+            let mut a = vec!["merge", "--no-edit", "--autostash"];
+            if let Some(t) = &title {
+                a.extend(["-m", t]);
+            }
+            a.push(&from);
+            a
+        }
         PullMode::Rebase => vec!["rebase", "--autostash", upstream_ref],
     };
     match git_cli::run(dir, &args, None) {
