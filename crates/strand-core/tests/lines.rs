@@ -53,7 +53,7 @@ fn pick(s: &Session, path: &str, f: impl Fn(LineKind, &str) -> bool) -> Vec<Line
 }
 
 fn partial(path: &str, lines: Vec<LineRef>) -> SelectedFile {
-    SelectedFile { path: path.into(), old_path: None, whole: false, lines }
+    SelectedFile { path: path.into(), old_path: None, whole: false, lines, stamp: None }
 }
 
 #[test]
@@ -67,7 +67,7 @@ fn commit_only_some_lines() {
     let s = Session::open(p).unwrap();
     assert_eq!(s.diff_worktree("a.txt", false, 3).unwrap().hunks.len(), 2);
     let first = pick(&s, "a.txt", |_, t| t.contains("2 行") || t == "第二行");
-    let sel = Selection { files: vec![partial("a.txt", first), SelectedFile { path: "b.txt".into(), old_path: None, whole: true, lines: vec![] }] };
+    let sel = Selection { files: vec![partial("a.txt", first), SelectedFile { path: "b.txt".into(), old_path: None, whole: true, lines: vec![], stamp: None }] };
     s.commit_create("只提交上面那处", &sel, false, None).unwrap();
 
     let committed = git(p, &["show", "HEAD:a.txt"]);
@@ -241,7 +241,7 @@ fn sign_off_line() {
     let s = Session::open(p).unwrap();
     // Whole-file commit
     std::fs::write(p.join("a.txt"), numbered(30).replace("第 1 行\n", "第一行\n")).unwrap();
-    let sel = Selection { files: vec![SelectedFile { path: "a.txt".into(), old_path: None, whole: true, lines: vec![] }] };
+    let sel = Selection { files: vec![SelectedFile { path: "a.txt".into(), old_path: None, whole: true, lines: vec![], stamp: None }] };
     s.commit_create("加签名", &sel, true, None).unwrap();
     assert!(git(p, &["log", "-1", "--format=%B"]).contains("Signed-off-by: 林夏 <linxia@example.com>"));
     // Partial-line commit

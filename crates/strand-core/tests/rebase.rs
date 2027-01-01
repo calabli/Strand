@@ -153,7 +153,7 @@ fn fixup_and_squash_into() {
     let s = Session::open(p).unwrap();
     std::fs::write(p.join("b.txt"), "b 改过\n").unwrap();
     std::fs::write(p.join("d.txt"), "d 不并入\n").unwrap();
-    let sel = Selection { files: vec![SelectedFile { path: "b.txt".into(), old_path: None, whole: true, lines: vec![] }] };
+    let sel = Selection { files: vec![SelectedFile { path: "b.txt".into(), old_path: None, whole: true, lines: vec![], stamp: None }] };
     s.commit_fixup(&r.b, &sel, None).unwrap();
     assert_eq!(titles(p, 4), "D\nC\nB\nA", "提交数和说明都不变");
     assert_eq!(git(p, &["show", "HEAD~2:b.txt"]), "b 改过");
@@ -163,7 +163,7 @@ fn fixup_and_squash_into() {
     std::fs::write(p.join("c.txt"), "c 改过\n").unwrap();
     let s = Session::open(p).unwrap();
     let c = git(p, &["rev-parse", "HEAD~1"]);
-    let sel = Selection { files: vec![SelectedFile { path: "c.txt".into(), old_path: None, whole: true, lines: vec![] }] };
+    let sel = Selection { files: vec![SelectedFile { path: "c.txt".into(), old_path: None, whole: true, lines: vec![], stamp: None }] };
     s.commit_fixup(&c, &sel, Some("C 的新说明\n\n正文第二段")).unwrap();
     assert_eq!(titles(p, 2), "D\nC 的新说明");
     assert_eq!(git(p, &["log", "-1", "--skip=1", "--format=%b"]), "正文第二段");

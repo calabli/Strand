@@ -1,6 +1,6 @@
 // Single lines of worktree changes: which ones are checked for the commit, and rolling one back.
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api/commands";
 import type { WorktreeStatus } from "../api/types";
 import { useRollbackPlan, type RollbackControls } from "../components/lineRollback";
@@ -11,7 +11,7 @@ import { msgOf, type Repository, type Say } from "./repository";
 
 /** Line checks (spec §4.3, §10.1): path → unchecked lines, all changed lines, and the changed line count when recorded; reset to all checked when the file content changes */
 export function useLineSelection(status: WorktreeStatus | null) {
-  const [lineSel, setLineSel] = useState<Record<string, { excluded: string[]; all: string[]; sig: string }>>({});
+  const [lineSel, setLineSel] = useState<Record<string, { excluded: string[]; all: string[]; sig: string; stamp?: string }>>({});
   const sigOf = (path: string) => {
     const c = status?.changes.find((x) => x.path === path);
     return c ? `${c.added}/${c.deleted}` : "";
@@ -23,16 +23,17 @@ export function useLineSelection(status: WorktreeStatus | null) {
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [status]);
-  const toggleLines = (path: string, keys: string[], on: boolean, all: string[]) =>
+  const toggleLines = (path: string, keys: string[], on: boolean, all: string[], stamp?: string) =>
     setLineSel((m) => {
-      const cur = new Set(m[path]?.excluded ?? []);
+      // Checks made on other content don't carry over: they are positions in that diff
+      const cur = new Set(m[path] && m[path].stamp === stamp ? m[path].excluded : []);
       for (const k of keys) {
         if (on) cur.delete(k);
         else cur.add(k);
       }
       const n = { ...m };
       if (cur.size === 0) delete n[path];
-      else n[path] = { excluded: [...cur], all, sig: sigOf(path) };
+      else n[path] = { excluded: [...cur], all, sig: sigOf(path), stamp };
       return n;
     });
 
@@ -43,7 +44,18 @@ export function useLineSelection(status: WorktreeStatus | null) {
       delete n[path];
       return n;
     });
-  return { lineSel, toggleLines, clearLines };
+  /** The diff shown was read again: forget checks made on different content */
+  const syncStamp = useCallback(
+    (path: string, stamp: string) =>
+      setLineSel((m) => {
+        if (!m[path] || m[path].stamp === stamp) return m;
+        const n = { ...m };
+        delete n[path];
+        return n;
+      }),
+    [],
+  );
+  return { lineSel, toggleLines, clearLines, syncStamp };
 }
 export type LineSelection = ReturnType<typeof useLineSelection>;
 

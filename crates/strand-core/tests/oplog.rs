@@ -43,7 +43,7 @@ fn repo() -> tempfile::TempDir {
 }
 
 fn sel(files: &[&str]) -> Selection {
-    Selection { files: files.iter().map(|f| SelectedFile { path: f.to_string(), old_path: None, whole: true, lines: vec![] }).collect() }
+    Selection { files: files.iter().map(|f| SelectedFile { path: f.to_string(), old_path: None, whole: true, lines: vec![], stamp: None }).collect() }
 }
 
 fn head(p: &Path) -> String {

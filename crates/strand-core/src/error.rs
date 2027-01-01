@@ -40,6 +40,8 @@ pub enum ErrorCode {
     InvalidRegex,
     /// Partial clone: the task needs to download file contents for the whole history (e.g. searching historical changes)
     PartialClone,
+    /// A file to be overwritten was edited elsewhere; repeat with overwrite to replace it
+    EditedOutside,
 }
 
 #[derive(Debug, Clone, Serialize, thiserror::Error)]

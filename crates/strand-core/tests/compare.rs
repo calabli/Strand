@@ -84,7 +84,7 @@ fn patches_and_tree() {
 
     std::fs::write(p.join("a.txt"), "工作区里改\n").unwrap();
     std::fs::write(p.join("b.txt"), "不选\n").unwrap();
-    let sel = Selection { files: vec![SelectedFile { path: "a.txt".into(), old_path: None, whole: true, lines: vec![] }] };
+    let sel = Selection { files: vec![SelectedFile { path: "a.txt".into(), old_path: None, whole: true, lines: vec![], stamp: None }] };
     let wp = s.patch_worktree(&sel).unwrap();
     assert!(wp.contains("+工作区里改") && !wp.contains("不选"));
     // The patch applies back as is

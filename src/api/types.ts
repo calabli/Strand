@@ -147,7 +147,8 @@ export type ErrorCode =
   | "NO_REPO"
   | "GIT_MISSING"
   | "INVALID_REGEX"
-  | "PARTIAL_CLONE";
+  | "PARTIAL_CLONE"
+  | "EDITED_OUTSIDE";
 
 export interface CoreError {
   code: ErrorCode;
@@ -199,6 +200,8 @@ export interface FileDiff {
   truncated: boolean;
   /** A Git LFS file shown with its real content: committed whole only, no line checks */
   lfs?: boolean;
+  /** Worktree diffs: identifies the content, sent back with picked lines */
+  stamp?: string;
 }
 
 export interface LineRollback {
@@ -305,7 +308,7 @@ export interface RebaseResult {
 
 export interface Selection {
   /** When whole is false only the changed lines in lines are committed: line `line` of block `hunk` in diff_worktree (keep whitespace, 3 lines of context) */
-  files: { path: string; old_path?: string; whole: boolean; lines?: { hunk: number; line: number }[] }[];
+  files: { path: string; old_path?: string; whole: boolean; lines?: { hunk: number; line: number }[]; stamp?: string }[];
 }
 
 export interface CommitCreated {
@@ -530,7 +533,7 @@ export interface TaskProgress {
 // ---------- Conflict resolution (spec §8.10) ----------
 
 export type SessionKind = "merge" | "rebase" | "cherry_pick" | "revert" | "unstash";
-export type FileKind = "text" | "modify_delete" | "binary" | "lock" | "link" | "rename";
+export type FileKind = "text" | "modify_delete" | "binary" | "lock" | "link" | "rename" | "submodule";
 export type SideChange = "modified" | "deleted" | "added" | "renamed";
 
 /** The commit that introduced a change block (Block.origin in spec §8.10) */

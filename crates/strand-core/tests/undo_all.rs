@@ -40,7 +40,7 @@ fn commit(p: &Path, f: &str, s: &str, msg: &str) -> String {
 }
 
 fn sel(files: &[&str]) -> Selection {
-    Selection { files: files.iter().map(|f| SelectedFile { path: f.to_string(), old_path: None, whole: true, lines: vec![] }).collect() }
+    Selection { files: files.iter().map(|f| SelectedFile { path: f.to_string(), old_path: None, whole: true, lines: vec![], stamp: None }).collect() }
 }
 
 fn files(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {

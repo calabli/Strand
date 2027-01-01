@@ -117,8 +117,8 @@ export function useStashShelf({ refreshKey, ask, done, failed, say }: Deps) {
     [ask, refresh],
   );
 
-  const pop = useCallback((e: StashEntry) => run(api.stashApply(e.index, true), t("已取回贮藏")), [run]);
-  const apply = useCallback((e: StashEntry) => run(api.stashApply(e.index, false), t("已取回贮藏，条目保留")), [run]);
+  const pop = useCallback((e: StashEntry) => run(api.stashApply(e.id, true), t("已取回贮藏")), [run]);
+  const apply = useCallback((e: StashEntry) => run(api.stashApply(e.id, false), t("已取回贮藏，条目保留")), [run]);
   const drop = useCallback(
     (e: StashEntry) =>
       ask({
@@ -126,7 +126,7 @@ export function useStashShelf({ refreshKey, ask, done, failed, say }: Deps) {
         message: t("丢弃“{0}”。可以在操作时间线里撤销。", e.message),
         confirm: t("丢弃"),
         danger: true,
-        onSubmit: () => run(api.stashDrop(e.index), t("已丢弃贮藏")),
+        onSubmit: () => run(api.stashDrop(e.id), t("已丢弃贮藏")),
       }),
     [ask, run],
   );
@@ -139,7 +139,7 @@ export function useStashShelf({ refreshKey, ask, done, failed, say }: Deps) {
         message: t("在贮藏时所在的提交上新建分支并切换过去，再把这条贮藏取回到那里，取回后删除这条贮藏。贮藏和现在的代码冲突时用这个。可以在操作时间线里撤销。"),
         input: { initial: "", placeholder: t("新分支名") },
         confirm: t("新建分支并取回"),
-        onSubmit: (name) => run(api.stashBranch(e.index, name.trim()), t("已在新分支 {0} 上取回贮藏", name.trim())),
+        onSubmit: (name) => run(api.stashBranch(e.id, name.trim()), t("已在新分支 {0} 上取回贮藏", name.trim())),
       }),
     [ask, run],
   );

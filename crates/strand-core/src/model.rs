@@ -220,6 +220,9 @@ pub struct FileDiff {
     /// A Git LFS file shown with its real content: it can only be committed whole (lines can't be picked)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lfs: bool,
+    /// Identifies the committed and worktree content a worktree diff was made from, for [`SelectedFile::stamp`]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<String>,
 }
 
 /// A local branch whose commits are all in another branch (a candidate for "clean up merged branches")
@@ -256,6 +259,9 @@ pub struct SelectedFile {
     /// A changed line to commit: line `line` of block `hunk` in `diff_worktree(path, keep whitespace, 3 lines of context)`
     #[serde(default)]
     pub lines: Vec<LineRef>,
+    /// The diff's stamp when the lines were picked: committing is refused when the content changed since
+    #[serde(default)]
+    pub stamp: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, serde::Deserialize, PartialEq, Eq)]

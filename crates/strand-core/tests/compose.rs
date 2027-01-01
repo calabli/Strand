@@ -35,7 +35,7 @@ fn repo() -> tempfile::TempDir {
 }
 
 fn sel(paths: &[&str]) -> Selection {
-    Selection { files: paths.iter().map(|p| SelectedFile { path: p.to_string(), old_path: None, whole: true, lines: vec![] }).collect() }
+    Selection { files: paths.iter().map(|p| SelectedFile { path: p.to_string(), old_path: None, whole: true, lines: vec![], stamp: None }).collect() }
 }
 
 #[test]

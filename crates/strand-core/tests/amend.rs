@@ -12,7 +12,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 fn whole(p: &str) -> SelectedFile {
-    SelectedFile { path: p.into(), old_path: None, whole: true, lines: vec![] }
+    SelectedFile { path: p.into(), old_path: None, whole: true, lines: vec![], stamp: None }
 }
 
 fn repo() -> tempfile::TempDir {
@@ -62,7 +62,7 @@ fn amend_some_lines() {
     let s = Session::open(p).unwrap();
     let d0 = s.diff_worktree("b.txt", false, 3).unwrap();
     let lines: Vec<LineRef> = d0.hunks[0].lines.iter().enumerate().filter(|(_, l)| l.kind != LineKind::Context).map(|(j, _)| LineRef { hunk: 0, line: j as u32 }).collect();
-    s.commit_amend(None, &Selection { files: vec![SelectedFile { path: "b.txt".into(), old_path: None, whole: false, lines }] }, false, None).unwrap();
+    s.commit_amend(None, &Selection { files: vec![SelectedFile { path: "b.txt".into(), old_path: None, whole: false, lines, stamp: None }] }, false, None).unwrap();
     let committed = git(p, &["show", "HEAD:b.txt"]);
     assert!(committed.contains("二\n") && committed.contains("19"));
     assert_eq!(git(p, &["log", "-1", "--format=%s"]), "第二个");

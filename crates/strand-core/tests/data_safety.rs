@@ -64,7 +64,7 @@ fn diverge(p: &Path, file: &str, mine: impl AsRef<[u8]>, theirs: impl AsRef<[u8]
 }
 
 fn pick(files: &[&str]) -> Selection {
-    Selection { files: files.iter().map(|f| SelectedFile { path: f.to_string(), old_path: None, whole: true, lines: Vec::new() }).collect() }
+    Selection { files: files.iter().map(|f| SelectedFile { path: f.to_string(), old_path: None, whole: true, lines: Vec::new(), stamp: None }).collect() }
 }
 
 fn marks(mine: &str, theirs: &str) -> HashMap<String, ChangeMark> {

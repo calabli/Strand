@@ -541,14 +541,14 @@ export function stashPush() {
   mockStatus = { ...mockStatus, changes: [] };
   return ok(null, "贮藏改动", "stash");
 }
-export function stashApply(index: number, drop: boolean) {
-  const s = stashes.find((x) => x.index === index);
-  if (drop) stashes = stashes.filter((x) => x.index !== index);
+export function stashApply(id: string, drop: boolean) {
+  const s = stashes.find((x) => x.id === id);
+  if (drop) stashes = stashes.filter((x) => x.id !== id);
   reindex();
   return ok(null, `${drop ? "取回" : "应用"}贮藏“${s?.message ?? ""}”`, "stash");
 }
-export function stashDrop(index: number) {
-  stashes = stashes.filter((x) => x.index !== index);
+export function stashDrop(id: string) {
+  stashes = stashes.filter((x) => x.id !== id);
   reindex();
   return ok(null, "丢弃贮藏", "stash");
 }

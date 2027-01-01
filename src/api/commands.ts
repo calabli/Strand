@@ -141,11 +141,11 @@ export const api = {
     inTauri ? call("diff_worktree", { path, ignoreWs, context }) : mock.diffFile(path, context),
   /** author: "Name <email>"; empty uses the identity from Git config */
   /** noVerify: skip the pre-commit and commit-msg hooks; a hook stopping the commit gives HOOK_FAILED with its output */
-  commitCreate: (message: string, selection: Selection, signOff = false, author: string | null = null, noVerify = false): Promise<CommitCreated> =>
-    inTauri ? call("commit_create", { message, selection, signOff, author, noVerify }) : mock.commitCreate(message, selection, noVerify),
+  commitCreate: (repo: string, message: string, selection: Selection, signOff = false, author: string | null = null, noVerify = false): Promise<CommitCreated> =>
+    inTauri ? call("commit_create", { repo, message, selection, signOff, author, noVerify }) : mock.commitCreate(message, selection, noVerify),
   /** Amend the last commit; an empty message keeps the original */
-  commitAmend: (message: string | null, selection: Selection, signOff = false, author: string | null = null, noVerify = false): Promise<CommitCreated> =>
-    inTauri ? call("commit_amend", { message, selection, signOff, author, noVerify }) : mock.commitAmend(message),
+  commitAmend: (repo: string, message: string | null, selection: Selection, signOff = false, author: string | null = null, noVerify = false): Promise<CommitCreated> =>
+    inTauri ? call("commit_amend", { repo, message, selection, signOff, author, noVerify }) : mock.commitAmend(message),
   hooksList: (): Promise<Hooks> => (inTauri ? call("hooks_list") : mock.hooksList()),
   hookRead: (name: string): Promise<string> => (inTauri ? call("hook_read", { name }) : mock.hookRead(name)),
   hookWrite: (name: string, text: string): Promise<void> => (inTauri ? call("hook_write", { name, text }) : mock.hookWrite(name, text)),
@@ -309,7 +309,7 @@ export const api = {
   /** Move every untracked file to the trash (undoable) */
   untrackedDeleteAll: (): Promise<Written<string[]>> => (inTauri ? call("untracked_delete_all") : mock.slow([])),
   /** Create a branch where a stash was made and bring the stash back there */
-  stashBranch: (index: number, name: string): Promise<Written<null>> => (inTauri ? call("stash_branch", { index, name }) : mock.slow(null)),
+  stashBranch: (id: string, name: string): Promise<Written<null>> => (inTauri ? call("stash_branch", { id, name }) : mock.slow(null)),
   /** Open a repository in a new window (a separate Strand process) */
   openNewWindow: (path: string): Promise<void> => (inTauri ? call("open_new_window", { path }) : Promise.resolve(void window.open(location.href, "_blank"))),
   /** Close the window (⌘W with no file tab shown) */
@@ -370,10 +370,10 @@ export const api = {
 
   // Conflict resolution (spec §8). Marks are kept in the frontend and passed in all at once when applying a file
   mergeSession: (): Promise<MergeSession | null> => (inTauri ? call("merge_session") : mock.mergeSession()),
-  mergeApplyFile: (path: string, marks: Record<string, ChangeMark>): Promise<Written<null>> =>
-    inTauri ? call("merge_apply_file", { path, marks }) : mock.mergeApplyFile(path, marks),
-  mergeTakeFile: (path: string, side: Side): Promise<Written<null>> =>
-    inTauri ? call("merge_take_file", { path, side }) : mock.mergeTakeFile(path),
+  mergeApplyFile: (path: string, marks: Record<string, ChangeMark>, overwrite = false): Promise<Written<null>> =>
+    inTauri ? call("merge_apply_file", { path, marks, overwrite }) : mock.mergeApplyFile(path, marks),
+  mergeTakeFile: (path: string, side: Side, overwrite = false): Promise<Written<null>> =>
+    inTauri ? call("merge_take_file", { path, side, overwrite }) : mock.mergeTakeFile(path),
   /** The rebaseable range; the maximum range when from is empty */
   rebaseRange: (from: string | null = null): Promise<RebaseRange> => (inTauri ? call("rebase_range", { from }) : mock.rebaseRange(from)),
   /** steps are in the new order, oldest first, covering one contiguous stretch from some commit to the latest */
@@ -440,9 +440,9 @@ export const api = {
   stashPush: (message: string | null = null, includeUntracked = false): Promise<Written<null>> =>
     inTauri ? call("stash_push", { message, includeUntracked }) : mock.stashPush(),
   /** Restore a stash: drop true restores and deletes, otherwise restores and keeps; returns CONFLICTS on conflicts and the repository enters "restore in progress" */
-  stashApply: (index: number, drop: boolean): Promise<Written<null>> =>
-    inTauri ? call("stash_apply", { index, drop }) : mock.stashApply(index, drop),
-  stashDrop: (index: number): Promise<Written<null>> => (inTauri ? call("stash_drop", { index }) : mock.stashDrop(index)),
+  stashApply: (id: string, drop: boolean): Promise<Written<null>> =>
+    inTauri ? call("stash_apply", { id, drop }) : mock.stashApply(id, drop),
+  stashDrop: (id: string): Promise<Written<null>> => (inTauri ? call("stash_drop", { id }) : mock.stashDrop(id)),
   shelfList: (): Promise<ShelfEntry[]> => (inTauri ? call("shelf_list") : mock.shelfList()),
   shelfSave: (name: string, paths: string[]): Promise<Written<ShelfEntry>> =>
     inTauri ? call("shelf_save", { name, paths }) : mock.shelfSave(name, paths),

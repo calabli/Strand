@@ -244,14 +244,22 @@ impl Session {
         let path = self.oplog_dir()?.join("oplog.json");
         let stamp = file_stamp(&path);
         if self.oplog.file.is_none() || stamp != self.oplog.stamp {
-            self.oplog_read(&path, stamp);
+            self.oplog_read(&path, stamp)?;
         }
         Ok(self.oplog.file.as_mut().expect("刚读过"))
     }
 
-    fn oplog_read(&mut self, path: &Path, stamp: Option<(std::time::SystemTime, u64)>) {
+    fn oplog_read(&mut self, path: &Path, stamp: Option<(std::time::SystemTime, u64)>) -> Result<()> {
         let first = self.oplog.file.is_none();
-        let f: File = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let f: File = match crate::files::read_json(path, "操作日志") {
+            Ok(f) => f,
+            // Damaged, and copied aside: start a new log, numbered after the snapshots still kept so none is replaced
+            Err(e) if e.detail.as_ref().and_then(|d| d.get("copy")).is_some_and(|c| !c.is_null()) => {
+                crate::console::note(&e.message);
+                File { next_id: self.last_kept_id(), ..Default::default() }
+            }
+            Err(e) => return Err(e),
+        };
         // Entries made in a linked worktree by an earlier version were kept under names shared with the main folder: keep them under this worktree's own
         if first
             && !f.entries.is_empty()
@@ -265,6 +273,18 @@ impl Session {
         }
         self.oplog.file = Some(f);
         self.oplog.stamp = stamp;
+        Ok(())
+    }
+
+    /// The highest entry id among this worktree's keep refs
+    fn last_kept_id(&self) -> u64 {
+        let Ok(repo) = self.git2() else { return 0 };
+        let prefix = keep_prefix(&repo);
+        let Ok(refs) = repo.references_glob(&format!("{prefix}*")) else { return 0 };
+        refs.flatten()
+            .filter_map(|r| r.name().ok()?.strip_prefix(&prefix)?.split('-').next()?.parse().ok())
+            .max()
+            .unwrap_or(0)
     }
 
     /// Start changing the log: wait for other windows and read what they wrote. Hold the returned lock until [`Self::oplog_save`]
@@ -278,7 +298,7 @@ impl Session {
             Err(_) => None,
         };
         let path = dir.join("oplog.json");
-        self.oplog_read(&path, file_stamp(&path));
+        self.oplog_read(&path, file_stamp(&path))?;
         Ok(lock)
     }
 
@@ -342,7 +362,7 @@ impl Session {
             }
         }
         let stash = self.stash_list()?.into_iter().map(|e| StashRef { id: e.id, message: e.message }).collect();
-        Ok(Snapshot { head, refs, branch_config: branch_config(&repo), index, worktree, stash, shelf: self.shelf_visible(), files: None, worktrees: None, conflict: None })
+        Ok(Snapshot { head, refs, branch_config: branch_config(&repo), index, worktree, stash, shelf: self.shelf_visible()?, files: None, worktrees: None, conflict: None })
     }
 
     /// A normal snapshot plus the files and worktrees `scope` asks to record
@@ -826,7 +846,7 @@ impl Session {
         }) {
             return Some("贮藏列表在别处被修改过".into());
         }
-        if a.shelf.as_ref().is_some_and(|want| *want != self.shelf_visible()) {
+        if a.shelf.as_ref().is_some_and(|want| self.shelf_visible().is_ok_and(|now| *want != now)) {
             return Some("暂存架在别处被修改过".into());
         }
         if repo.is_bare() {
@@ -1237,7 +1257,9 @@ fn restore_branch_config(root: &Path, to: &Side) {
         let section = format!("branch.{name}");
         let _ = crate::git_cli::run(root, &["config", "--local", "--remove-section", &section], None);
         for (key, value) in had.into_iter().flatten() {
-            let _ = crate::git_cli::run(root, &["config", "--local", "--add", &format!("{section}.{key}"), value], None);
+            if let Err(e) = crate::git_cli::run(root, &["config", "--local", "--add", &format!("{section}.{key}"), value], None) {
+                crate::console::note(&format!("没能恢复分支设置 {section}.{key}：{}", e.message));
+            }
         }
     }
 }
@@ -1575,6 +1597,10 @@ fn apply(repo: &git2::Repository, to: &Side, plan: &Plan, root: &Path) -> Result
             }
         }
     }
+    // Applying isn't one atomic step, so look for what would stop it halfway before changing anything
+    if !repo.is_bare() {
+        check_unlocked(repo, root, plan)?;
+    }
     let msg = "strand: undo/redo";
     // Refs: delete first, then create, so parent/child names like a and a/b don't block each other
     for (k, v) in &to.refs {
@@ -1627,6 +1653,31 @@ fn apply(repo: &git2::Repository, to: &Side, plan: &Plan, root: &Path) -> Result
         crate::stash::refresh_index(root);
         let _ = crate::git_cli::run(root, &["sparse-checkout", "reapply"], None);
     }
+    Ok(())
+}
+
+/// Refuse while the index is locked or, on Windows, while another program holds a file that would be replaced
+fn check_unlocked(repo: &git2::Repository, root: &Path, plan: &Plan) -> Result<()> {
+    if !plan.index.is_empty() && repo.path().join("index.lock").exists() {
+        return Err(CoreError::new(ErrorCode::RepoBusy, "另一个 Git 程序正在使用这个仓库，稍后再试"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const DELETE: u32 = 0x0001_0000;
+        for p in plan.worktree.keys().chain(plan.files.keys()) {
+            let full = root.join(p);
+            // Opening for deletion fails when a program holds the file without sharing that
+            if full.is_file()
+                && let Err(e) = std::fs::OpenOptions::new().access_mode(DELETE).open(&full)
+                && e.raw_os_error() == Some(32)
+            {
+                return Err(CoreError::new(ErrorCode::RepoBusy, format!("{p} 正在被别的程序使用，关掉它再试")));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = root;
     Ok(())
 }
 
@@ -1725,6 +1776,17 @@ fn checkout_blobs(repo: &git2::Repository, root: &Path, files: &[(&str, git2::Oi
 
 /// Restore the stash list to `list` (newest first): clear it, then push back from oldest to newest, keeping messages
 fn rebuild_stash(root: &Path, list: &[StashRef]) -> Result<()> {
+    let old = crate::git_cli::run(root, &["stash", "list", "--format=%H%x00%gs"], None)?;
+    let old: Vec<StashRef> = old.lines().filter_map(|l| l.split_once('\0')).map(|(id, message)| StashRef { id: id.to_string(), message: message.to_string() }).collect();
+    let rebuilt = store_stashes(root, list);
+    if rebuilt.is_err() {
+        // Don't leave part of the list: put back what was there
+        let _ = store_stashes(root, &old);
+    }
+    rebuilt
+}
+
+fn store_stashes(root: &Path, list: &[StashRef]) -> Result<()> {
     crate::git_cli::run(root, &["stash", "clear"], None)?;
     for s in list.iter().rev() {
         crate::git_cli::run(root, &["stash", "store", "--message", &s.message, &s.id], None)?;

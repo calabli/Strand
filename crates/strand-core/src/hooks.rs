@@ -107,6 +107,18 @@ fn read_regular_string(p: &Path) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&b).into_owned())
 }
 
+/// A script as it can be edited and saved again without losing any of it
+fn read_editable(p: &Path) -> Result<String> {
+    use std::io::Read;
+    let err = |e: std::io::Error| CoreError::git("读取钩子失败", e);
+    let mut b = Vec::new();
+    std::fs::File::open(p).map_err(err)?.take(MAX_HOOK_BYTES + 1).read_to_end(&mut b).map_err(err)?;
+    if b.len() as u64 > MAX_HOOK_BYTES {
+        return Err(CoreError::new(ErrorCode::InvalidRange, "这个钩子超过 1 MB，请用别的编辑器修改"));
+    }
+    String::from_utf8(b).map_err(|_| CoreError::new(ErrorCode::InvalidRange, "这个钩子不是 UTF-8 文本，请用别的编辑器修改"))
+}
+
 fn state_of(d: &Path, name: &str) -> (HookState, Option<PathBuf>) {
     let active = d.join(name);
     if is_regular_file(&active) {
@@ -194,7 +206,7 @@ pub fn read(dir: &Path, name: &str) -> Result<String> {
     check_name(name)?;
     let (_, file) = state_of(&hooks_dir(dir)?, name);
     match file {
-        Some(f) => read_regular_string(&f).map_err(|e| CoreError::git("读取钩子失败", e)),
+        Some(f) => read_editable(&f),
         None => Ok(String::new()),
     }
 }
@@ -211,9 +223,13 @@ pub fn write(dir: &Path, name: &str, text: &str) -> Result<()> {
     {
         return Err(CoreError::new(ErrorCode::InvalidName, "钩子文件不能是符号链接"));
     }
+    if target.exists() {
+        // Never replace what couldn't have been shown whole
+        read_editable(&target)?;
+    }
     // Scripts run by sh need LF line endings even when written on Windows
     let body = text.replace("\r\n", "\n");
-    std::fs::write(&target, body).map_err(|e| CoreError::git("保存钩子失败", e))?;
+    crate::files::write_atomic(&target, body.as_bytes()).map_err(|e| CoreError::git("保存钩子失败", e))?;
     make_executable(&target)
 }
 

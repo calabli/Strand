@@ -6,7 +6,6 @@
 //!   extensions it shows and an HTML page that draws them. The page runs in a sandboxed frame and is only sent the
 //!   file's bytes; it can't reach Strand, the repository or the network.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -116,36 +115,24 @@ fn run_textconv(dir: &Path, command: &str, file: &Path) -> Result<String> {
     cmd.arg("-c").arg(format!("{command} \"$@\"")).arg(command).arg(file);
     cmd.current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     git_cli::hide_console(&mut cmd);
+    crate::proc::own_group(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| CoreError::git("运行 textconv 命令失败", e))?;
-    let mut out = child.stdout.take().expect("piped");
-    let mut err = child.stderr.take().expect("piped");
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = (&mut out).take(MAX_TEXT as u64 + 1).read_to_end(&mut buf);
-        // Drain the rest so the command isn't blocked writing
-        let _ = std::io::copy(&mut out, &mut std::io::sink());
-        buf
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = err.read_to_string(&mut s);
-        s
-    });
+    let reader = crate::proc::drain(child.stdout.take().expect("piped"), MAX_TEXT + 1, || {});
+    let err_reader = crate::proc::drain(child.stderr.take().expect("piped"), 1 << 16, || {});
     let start = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
             Ok(None) if start.elapsed() > TEXTCONV_TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
+                crate::proc::kill_tree(&mut child);
                 return Err(CoreError::new(ErrorCode::GitFailed, format!("textconv 命令超过 {} 秒没有结束，已停止", TEXTCONV_TIMEOUT.as_secs())));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(e) => return Err(CoreError::git("等待 textconv 命令结束失败", e)),
         }
     };
-    let buf = reader.join().unwrap_or_default();
-    let stderr = err_reader.join().unwrap_or_default();
+    let buf = reader.finish(Duration::from_secs(2));
+    let stderr = String::from_utf8_lossy(&err_reader.finish(Duration::from_secs(2))).into_owned();
     if !status.success() {
         let first = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
         return Err(CoreError::new(ErrorCode::GitFailed, format!("textconv 命令失败：{first}")).with_detail(serde_json::json!({ "stderr": stderr })));

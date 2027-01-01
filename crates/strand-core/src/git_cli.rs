@@ -9,6 +9,9 @@ use crate::model::GitInfo;
 
 pub const MIN_GIT_VERSION: (u32, u32) = (2, 30);
 
+/// A local git command running longer than this is ended. Generous: hooks run inside commit, and large repositories are slow.
+const LOCAL_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
 pub fn check() -> GitInfo {
     let min_version = format!("{}.{}", MIN_GIT_VERSION.0, MIN_GIT_VERSION.1);
     let mut cmd = Command::new("git");
@@ -107,6 +110,7 @@ pub(crate) fn run_raw(dir: &std::path::Path, args: &[&str], stdin: Option<&[u8]>
         cmd.env(k, v);
     }
     hide_console(&mut cmd);
+    crate::proc::own_group(&mut cmd);
     let timer = crate::console::Timer::start();
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound && dir.is_dir() {
@@ -125,11 +129,14 @@ pub(crate) fn run_raw(dir: &std::path::Path, args: &[&str], stdin: Option<&[u8]>
                 r
             })
         });
-        let out = child.wait_with_output();
+        let out = crate::proc::output_within(child, LOCAL_LIMIT);
         let wr = wh.map(|h| h.join().unwrap_or(Ok(())));
         (wr, out)
     });
-    let out = out_res.map_err(|e| crate::CoreError::git("等待 git 结束失败", e))?;
+    let Some(out) = out_res.map_err(|e| crate::CoreError::git("等待 git 结束失败", e))? else {
+        timer.done(args, "", "（超过 30 分钟没有结束，已停止）", false);
+        return Err(crate::CoreError::new(crate::ErrorCode::GitFailed, "Git 超过 30 分钟没有结束，已停止"));
+    };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr_raw = String::from_utf8_lossy(&out.stderr);
     timer.done(args, &stdout, &stderr_raw, out.status.success());

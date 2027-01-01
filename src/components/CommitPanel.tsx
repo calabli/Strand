@@ -51,7 +51,7 @@ interface Props {
   /** Report check changes to the outside (for Fixup / Squash Into) */
   onPickedChange: (sel: Selection) => void;
   /** Line checks: path → unchecked lines and all changed lines (keys are "block:line") */
-  lineSel: Record<string, { excluded: string[]; all: string[] }>;
+  lineSel: Record<string, { excluded: string[]; all: string[]; stamp?: string }>;
   onClearLines: (path: string) => void;
   /** Discard these files' changes (confirms first) */
   onDiscard: (paths: string[]) => void;
@@ -216,6 +216,7 @@ export function CommitPanel({ ref, repoPath, onWritten, status, disabled, active
       return {
         path: c.path,
         whole: false,
+        stamp: ls.stamp,
         lines: ls.all.filter((k) => !ex.has(k)).map((k) => {
           const [hunk, line] = k.split(":").map(Number);
           return { hunk, line };
@@ -474,7 +475,7 @@ export function CommitPanel({ ref, repoPath, onWritten, status, disabled, active
     setBusy(true);
     try {
       if (!(await preCommit(picked))) return;
-      const r = await api.commitCreate(msg, selectionOf(picked), settings().signOff, author.trim() || null, skipHooks || !settings().runHooks);
+      const r = await api.commitCreate(repoPath, msg, selectionOf(picked), settings().signOff, author.trim() || null, skipHooks || !settings().runHooks);
       remember(msg.trim());
       afterCommit();
       onCommitted(r, picked.length, push);
@@ -500,7 +501,7 @@ export function CommitPanel({ ref, repoPath, onWritten, status, disabled, active
     try {
       if (picked.length && !(await preCommit(picked))) return;
       if (target === targets?.[0]?.id) {
-        const r = await api.commitAmend(m, selectionOf(picked), settings().signOff, author.trim() || null, skipHooks || !settings().runHooks);
+        const r = await api.commitAmend(repoPath, m, selectionOf(picked), settings().signOff, author.trim() || null, skipHooks || !settings().runHooks);
         if (m) remember(m.trim());
         afterCommit();
         setAmend(false);

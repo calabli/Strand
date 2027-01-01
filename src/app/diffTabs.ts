@@ -20,7 +20,7 @@ export function useDiffTabs<T extends string>({ directoryChanges, worktreePaths 
   const diffRequest = useRef(0);
   /** Open diff tabs (like file tabs); target is the one shown */
   const [diffTabs, setDiffTabs] = useState<DiffTarget[]>([]);
-  const [diff, setDiff] = useState<{ data: FileDiff | null; loading: boolean; error: string | null; pickKeys?: Map<string, string> }>({
+  const [diff, setDiff] = useState<{ data: FileDiff | null; loading: boolean; error: string | null; pickKeys?: Map<string, string>; pickStamp?: string }>({
     data: null,
     loading: false,
     error: null,
@@ -33,7 +33,7 @@ export function useDiffTabs<T extends string>({ directoryChanges, worktreePaths 
     const update: typeof setDiff = (result) => {
       if (request === diffRequest.current) setDiff(result);
     };
-    update((d) => ({ data: quiet ? d.data : null, loading: !quiet, error: null, pickKeys: quiet ? d.pickKeys : undefined }));
+    update((d) => ({ data: quiet ? d.data : null, loading: !quiet, error: null, pickKeys: quiet ? d.pickKeys : undefined, pickStamp: quiet ? d.pickStamp : undefined }));
     if (t.kind === "worktree") {
       // Worktree: show the whole file; line checks are recorded per block with 3 lines of context (the core layer finds lines the same way when committing),
       // so also fetch a diff with 3 lines of context and map each changed line by line number to its "block:line" there
@@ -46,7 +46,7 @@ export function useDiffTabs<T extends string>({ directoryChanges, worktreePaths 
               if (l.kind === "add" && l.new_no) pickKeys.set(`a:${l.new_no}`, `${i}:${j}`);
             }),
           );
-          update({ data: full, loading: false, error: null, pickKeys });
+          update({ data: full, loading: false, error: null, pickKeys, pickStamp: short.stamp });
         },
         (e) => update({ data: null, loading: false, error: msgOf(e) }),
       );

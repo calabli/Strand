@@ -57,6 +57,8 @@ pub enum FileKind {
     Link,
     /// Both sides renamed the same file to different names: you can only pick whose name (and content) to keep
     Rename,
+    /// A submodule on either side (its entry names a commit, not file content): whole only
+    Submodule,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -145,6 +147,9 @@ struct RecordedFile {
     mine_path: Option<String>,
     #[serde(default)]
     theirs_path: Option<String>,
+    /// The worktree file as it was when the conflict was first read, to notice edits made elsewhere since
+    #[serde(default)]
+    stamp: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -195,6 +200,8 @@ pub struct FinishResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next: Option<MergeSession>,
 }
+
+const GITLINK: u32 = 0o160000;
 
 const LOCK_FILES: &[&str] = &[
     "Cargo.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "Gemfile.lock", "poetry.lock",
@@ -250,14 +257,17 @@ impl Session {
                 e.as_ref().and_then(|e| repo.find_blob(e.id).ok()).map(|b| b.content().to_vec())
             };
             let (base, mine_b, theirs_b) = (blob(&c.ancestor), blob(&m), blob(&t));
-            let change = |side: &Option<Vec<u8>>| match (side, &base) {
+            // By the entries, not their content: a submodule's entry has none to read
+            let change = |side: &Option<git2::IndexEntry>| match (side, &c.ancestor) {
                 (None, _) => SideChange::Deleted,
                 (Some(_), None) => SideChange::Added,
                 (Some(_), Some(_)) => SideChange::Modified,
             };
-            let (mine_change, theirs_change) = (change(&mine_b), change(&theirs_b));
+            let (mine_change, theirs_change) = (change(&m), change(&t));
+            let submodule = [&c.ancestor, &m, &t].into_iter().flatten().any(|e| e.mode == GITLINK);
             let name = path.rsplit('/').next().unwrap_or(&path);
             let kind = match (&mine_b, &theirs_b) {
+                _ if submodule => FileKind::Submodule,
                 (None, _) | (_, None) => FileKind::ModifyDelete,
                 _ if [&m, &t].into_iter().flatten().any(|e| e.mode == 0o120000) => FileKind::Link,
                 (Some(a), Some(b)) if is_binary(a) || is_binary(b) => FileKind::Binary,
@@ -322,6 +332,7 @@ impl Session {
                     theirs_change: f.theirs_change,
                     mine_path: f.mine_path.clone(),
                     theirs_path: f.theirs_path.clone(),
+                    stamp: Some(self.worktree_stamp(&f.path)),
                 });
             }
         }
@@ -333,14 +344,14 @@ impl Session {
             for p in crate::message::conflicts_note(&msg).map(|n| n.files).unwrap_or_default() {
                 let known = rec.files.iter().any(|r| r.path == p || r.mine_path.as_deref() == Some(&p) || r.theirs_path.as_deref() == Some(&p));
                 if !known {
-                    rec.files.push(RecordedFile { path: p, kind: FileKind::Text, mine_change: SideChange::Modified, theirs_change: SideChange::Modified, mine_path: None, theirs_path: None });
+                    rec.files.push(RecordedFile { path: p, kind: FileKind::Text, mine_change: SideChange::Modified, theirs_change: SideChange::Modified, mine_path: None, theirs_path: None, stamp: None });
                 }
             }
         }
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(&path, serde_json::to_vec(&rec).unwrap_or_default());
+        let _ = crate::files::write_atomic(&path, &serde_json::to_vec(&rec).unwrap_or_default());
         let mut done: Vec<ConflictFile> = rec
             .files
             .iter()
@@ -358,6 +369,21 @@ impl Session {
             .collect();
         done.sort_by(|a, b| a.path.cmp(&b.path));
         done
+    }
+
+    fn worktree_stamp(&self, path: &str) -> String {
+        git2::Oid::hash_file(git2::ObjectType::Blob, self.path().join(path)).map(|o| o.to_string()).unwrap_or_default()
+    }
+
+    /// Resolving replaces the worktree file: refuse when it was edited since the conflict was read
+    fn check_not_edited(&self, path: &str) -> Result<()> {
+        let Ok(file) = self.conflict_record_file() else { return Ok(()) };
+        let rec: ConflictRecord = std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let then = rec.files.into_iter().find(|f| f.path == path).and_then(|f| f.stamp);
+        if then.is_some_and(|s| s != self.worktree_stamp(path)) {
+            return Err(CoreError::new(ErrorCode::EditedOutside, format!("{path} 在别处被改过，继续会覆盖这些修改")));
+        }
+        Ok(())
     }
 
     /// The operation ended (finished or aborted): clear the conflict record
@@ -434,6 +460,11 @@ impl Session {
     /// Build a text file's result from the marks, write it to the worktree and mark it resolved.
     /// Returns `UNMARKED_BLOCKS` when blocks are unmarked, with the incomplete ones in `detail.ids`.
     pub fn merge_apply_file(&self, path: &str, marks: &HashMap<String, ChangeMark>) -> Result<()> {
+        self.merge_apply_file_with(path, marks, false)
+    }
+
+    /// [`merge_apply_file`](Self::merge_apply_file); `overwrite` replaces the file even when it was edited elsewhere
+    pub fn merge_apply_file_with(&self, path: &str, marks: &HashMap<String, ChangeMark>, overwrite: bool) -> Result<()> {
         let session = self.merge_session_with(false)?.ok_or_else(|| CoreError::new(ErrorCode::InvalidRange, "现在没有要解决的冲突"))?;
         let file = session
             .unresolved()
@@ -483,18 +514,29 @@ impl Session {
             // Writing would go through the link into the file it points to
             return Err(CoreError::new(ErrorCode::InvalidRange, "这个文件只能整个接受一边"));
         }
-        std::fs::write(full, lossless::encode(&text)).map_err(|e| CoreError::git("写入文件失败", e))?;
+        if !overwrite {
+            self.check_not_edited(path)?;
+        }
+        crate::files::write_atomic(&full, &lossless::encode(&text)).map_err(|e| CoreError::git("写入文件失败", e))?;
         git_cli::run(self.path(), &["add", "--", &git_cli::literal(path)], None)?;
         Ok(())
     }
 
     /// Take one side for the whole file (spec §8.7). When that side deleted the file, the result is a deletion.
     pub fn merge_take_file(&self, path: &str, side: Side) -> Result<()> {
+        self.merge_take_file_with(path, side, false)
+    }
+
+    /// [`merge_take_file`](Self::merge_take_file); `overwrite` replaces the file even when it was edited elsewhere
+    pub fn merge_take_file_with(&self, path: &str, side: Side, overwrite: bool) -> Result<()> {
         let session = self.merge_session_with(false)?.ok_or_else(|| CoreError::new(ErrorCode::InvalidRange, "现在没有要解决的冲突"))?;
         let file = session
             .unresolved()
             .find(|f| f.path == path)
             .ok_or_else(|| CoreError::new(ErrorCode::NotFound, format!("{path} 没有冲突，或已经解决")))?;
+        if !overwrite && file.kind != FileKind::Submodule {
+            self.check_not_edited(path)?;
+        }
         // Rename conflict: keep the chosen side's new name, remove the other new name and the original
         if file.kind == FileKind::Rename {
             let (keep, other) = match side {
@@ -509,6 +551,26 @@ impl Session {
             let _ = std::fs::remove_file(self.path().join(path));
             git_cli::run(self.path(), &["add", "--", &git_cli::literal(keep)], None)?;
             return Ok(());
+        }
+        if file.kind == FileKind::Submodule {
+            // Git's stage 2 is "ours", 3 "theirs"; during a rebase "yours" is git's theirs
+            let stage = if (side == Side::Mine) != (session.kind == SessionKind::Rebase) { 2 } else { 3 };
+            let index = self.git2()?.index().map_err(|e| CoreError::git("读取索引失败", e))?;
+            match index.get_path(Path::new(path), stage) {
+                // Record the chosen commit; the submodule's folder is left as it is, and shows as moved until updated
+                Some(e) if e.mode == GITLINK => {
+                    let info = format!("160000,{},{path}", e.id);
+                    git_cli::run(self.path(), &["update-index", "--add", "--cacheinfo", &info], None)?;
+                    return Ok(());
+                }
+                // Removed on that side: drop it from the index only, keeping the folder and what is in it
+                None => {
+                    git_cli::run(self.path(), &["rm", "-q", "--cached", "--", &git_cli::literal(path)], None)?;
+                    return Ok(());
+                }
+                // A file on that side: taken like any file, below
+                Some(_) => {}
+            }
         }
         let deleted = match side {
             Side::Mine => file.mine_change == SideChange::Deleted,

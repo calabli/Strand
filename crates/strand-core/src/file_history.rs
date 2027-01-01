@@ -145,7 +145,7 @@ impl Session {
         let (old, new) = (crate::lfs::resolve_bytes(&repo, old), crate::lfs::resolve_bytes(&repo, new));
         let binary = old.iter().take(8000).any(|&b| b == 0) || new.iter().take(8000).any(|&b| b == 0);
         if binary {
-            return Ok(FileDiff { path: to_path.to_string(), binary: true, hunks: Vec::new(), truncated: false, lfs: false });
+            return Ok(FileDiff { path: to_path.to_string(), binary: true, hunks: Vec::new(), truncated: false, lfs: false, stamp: None });
         }
         let mut opts = git2::DiffOptions::new();
         opts.context_lines(context);
@@ -153,7 +153,7 @@ impl Session {
             .map_err(|e| CoreError::git("计算差异失败", e))?;
         let buf = patch.to_buf().map_err(|e| CoreError::git("计算差异失败", e))?;
         if buf.is_empty() {
-            return Ok(FileDiff { path: to_path.to_string(), binary: false, hunks: Vec::new(), truncated: false, lfs: false });
+            return Ok(FileDiff { path: to_path.to_string(), binary: false, hunks: Vec::new(), truncated: false, lfs: false, stamp: None });
         }
         let d = git2::Diff::from_buffer(&buf).map_err(|e| CoreError::git("计算差异失败", e))?;
         let mut fd = diff::first_file(&d, to_path)?;
@@ -176,7 +176,7 @@ impl Session {
             return Err(CoreError::new(ErrorCode::StateDiverged, "文件在别处被改过了，重新打开再编辑"));
         }
         let out = if expected.contains("\r\n") && !text.contains("\r\n") { text.replace('\n', "\r\n") } else { text.to_string() };
-        std::fs::write(&full, out).map_err(|e| CoreError::git("写入文件失败", e))?;
+        crate::files::write_atomic(&full, out.as_bytes()).map_err(|e| CoreError::git("写入文件失败", e))?;
         self.invalidate_status_cache();
         Ok(())
     }

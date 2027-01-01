@@ -172,13 +172,15 @@ fn credential(dir: &Path, op: &str, input: &str) -> Option<String> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "")
         .env("SSH_ASKPASS", "")
+        .env("GCM_INTERACTIVE", "never")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     crate::git_cli::hide_console(&mut cmd);
+    crate::proc::own_group(&mut cmd);
     let mut child = cmd.spawn().ok()?;
     child.stdin.take()?.write_all(input.as_bytes()).ok()?;
-    let out = child.wait_with_output().ok()?;
+    let out = crate::proc::output_within(child, std::time::Duration::from_secs(60)).ok()??;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -336,15 +338,32 @@ pub fn parse_gitlab(v: &Value) -> PullRequest {
     }
 }
 
-/// Open pull / merge requests, most recently updated first (at most 50)
+/// Open pull / merge requests, most recently updated first (at most [`MAX_PAGES`] pages of them)
 pub fn list(dir: &Path, h: &Hosting) -> Result<Vec<PullRequest>> {
     let token = need_token(dir, h)?;
     let (url, parse): (String, fn(&Value) -> PullRequest) = match h.kind {
-        HostKind::Github => (format!("{}/repos/{}/pulls?state=open&sort=updated&direction=desc&per_page=50", h.api(), h.path), parse_github),
-        HostKind::Gitlab => (format!("{}/projects/{}/merge_requests?state=opened&order_by=updated_at&per_page=50", h.api(), h.project()), parse_gitlab),
+        HostKind::Github => (format!("{}/repos/{}/pulls?state=open&sort=updated&direction=desc&per_page=100", h.api(), h.path), parse_github),
+        HostKind::Gitlab => (format!("{}/projects/{}/merge_requests?state=opened&order_by=updated_at&per_page=100", h.api(), h.project()), parse_gitlab),
     };
-    let v = call(h, &token, "GET", &url, None)?;
-    Ok(v.as_array().map(|a| a.iter().map(parse).collect()).unwrap_or_default())
+    let items = pages(h, &token, &url, |v| v.as_array().cloned())?;
+    Ok(items.iter().map(parse).collect())
+}
+
+const MAX_PAGES: usize = 5;
+
+/// Every item of a list of 100 to a page, stopping at the first page that isn't full
+fn pages(h: &Hosting, token: &str, url: &str, items: impl Fn(&Value) -> Option<Vec<Value>>) -> Result<Vec<Value>> {
+    let mut all = Vec::new();
+    for page in 1..=MAX_PAGES {
+        let v = call(h, token, "GET", &format!("{url}&page={page}"), None)?;
+        let got = items(&v).unwrap_or_default();
+        let full = got.len() == 100;
+        all.extend(got);
+        if !full {
+            break;
+        }
+    }
+    Ok(all)
 }
 
 /// Count GitHub check runs into a summary
@@ -384,8 +403,9 @@ pub fn checks(dir: &Path, h: &Hosting, number: u64, head_sha: &str) -> Result<Ch
     let token = need_token(dir, h)?;
     match h.kind {
         HostKind::Github => {
-            let v = call(h, &token, "GET", &format!("{}/repos/{}/commits/{}/check-runs?per_page=100", h.api(), h.path, head_sha), None)?;
-            Ok(checks_from_github(&v))
+            let url = format!("{}/repos/{}/commits/{}/check-runs?per_page=100", h.api(), h.path, head_sha);
+            let runs = pages(h, &token, &url, |v| v.get("check_runs").and_then(Value::as_array).cloned())?;
+            Ok(checks_from_github(&serde_json::json!({ "check_runs": runs })))
         }
         HostKind::Gitlab => {
             let v = call(h, &token, "GET", &format!("{}/projects/{}/merge_requests/{}", h.api(), h.project(), number), None)?;

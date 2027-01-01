@@ -301,6 +301,11 @@ pub fn pull_with(dir: &Path, mode: PullMode, fetch: bool, cancel: &Cancel, progr
     if fetch {
         let r = upstream_remote(dir).map(Ok).unwrap_or_else(|| default_remote(dir))?;
         run_net(dir, &["fetch", "--progress", "--prune", &r], cancel, progress)?;
+        // Fetching holds no lock: don't merge into a branch switched to meanwhile
+        require_normal(dir)?;
+        if current_branch(dir)?.as_deref() != Some(branch.as_str()) {
+            return Err(CoreError::new(ErrorCode::StateDiverged, format!("拉取期间已经离开分支 {branch}，没有合并")));
+        }
     }
     let incoming = behind_upstream(dir);
     if incoming == 0 {
@@ -779,6 +784,12 @@ fn classify_net_error(e: CoreError) -> CoreError {
     }
 }
 
+const HOOK_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+fn has_pre_push(dir: &Path) -> bool {
+    git_cli::run(dir, &["rev-parse", "--git-path", "hooks/pre-push"], None).is_ok_and(|p| dir.join(p.trim()).is_file())
+}
+
 /// Run a network-related git command: read progress, support cancel, time out on no-output duration.
 pub(crate) fn run_net(dir: &Path, args: &[&str], cancel: &Cancel, progress: &dyn Fn(Progress)) -> Result<String> {
     run_git_net(dir, args, None, &[], Some(IDLE_TIMEOUT), cancel, progress)
@@ -798,6 +809,8 @@ pub fn credential_probe(dir: &Path, url: &str, cancel: &Cancel) -> Result<String
 }
 
 fn run_git_net(dir: &Path, args: &[&str], input: Option<&str>, envs: &[(&str, &str)], idle_timeout: Option<Duration>, cancel: &Cancel, progress: &dyn Fn(Progress)) -> Result<String> {
+    // A pre-push hook may run its checks for minutes without printing anything, and before git says anything itself
+    let idle_timeout = idle_timeout.map(|t| if args.contains(&"push") && !args.contains(&"--no-verify") && has_pre_push(dir) { t.max(HOOK_IDLE_TIMEOUT) } else { t });
     let mut cmd = Command::new("git");
     cmd.args(args)
         .current_dir(dir)
@@ -811,6 +824,7 @@ fn run_git_net(dir: &Path, args: &[&str], input: Option<&str>, envs: &[(&str, &s
         cmd.env(k, v);
     }
     git_cli::hide_console(&mut cmd);
+    crate::proc::own_group(&mut cmd);
     let last = Arc::new(Mutex::new(Instant::now()));
     let ask = crate::askpass::serve(&mut cmd, cancel, last.clone());
     let timer = crate::console::Timer::start();
@@ -850,20 +864,18 @@ fn run_git_net(dir: &Path, args: &[&str], input: Option<&str>, envs: &[(&str, &s
             let _ = tx.send(String::from_utf8_lossy(&cur).into_owned());
         }
     });
-    let mut stdout = child.stdout.take().expect("已设置为 piped");
-    let out_reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stdout.read_to_string(&mut s);
-        s
+    // Output on stdout, such as a hook's, counts as a sign of life too
+    let seen = last.clone();
+    let out_reader = crate::proc::drain(child.stdout.take().expect("已设置为 piped"), usize::MAX, move || {
+        *seen.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     });
-
     let status = loop {
         for line in rx.try_iter() {
             progress(parse_progress(&line));
             lines.lock().unwrap().push(line);
         }
         if cancel.is_cancelled() {
-            kill_tree(&mut child);
+            crate::proc::kill_tree(&mut child);
             timer.done(args, "", &(lines.lock().unwrap_or_else(|e| e.into_inner()).join("\n") + "\n（已取消）"), false);
             return Err(CoreError::new(ErrorCode::Cancelled, "已取消"));
         }
@@ -873,9 +885,9 @@ fn run_git_net(dir: &Path, args: &[&str], input: Option<&str>, envs: &[(&str, &s
             && !asking
             && last.lock().unwrap_or_else(|e| e.into_inner()).elapsed() > limit
         {
-            kill_tree(&mut child);
-            timer.done(args, "", &(lines.lock().unwrap_or_else(|e| e.into_inner()).join("\n") + "\n（超过 60 秒没有响应，已停止）"), false);
-            return Err(CoreError::new(ErrorCode::Network, "远程仓库超过 60 秒没有响应，已停止"));
+            crate::proc::kill_tree(&mut child);
+            timer.done(args, "", &(lines.lock().unwrap_or_else(|e| e.into_inner()).join("\n") + "\n（太久没有响应，已停止）"), false);
+            return Err(CoreError::new(ErrorCode::Network, "远程仓库太久没有响应，已停止"));
         }
         match child.try_wait() {
             Ok(Some(s)) => break s,
@@ -883,11 +895,11 @@ fn run_git_net(dir: &Path, args: &[&str], input: Option<&str>, envs: &[(&str, &s
             Err(e) => return Err(CoreError::git("等待 git 结束失败", e)),
         }
     };
-    let _ = reader.join();
+    crate::proc::join_within(&reader, Duration::from_secs(2));
     for line in rx.try_iter() {
         lines.lock().unwrap_or_else(|e| e.into_inner()).push(line);
     }
-    let stdout = out_reader.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&out_reader.finish(Duration::from_secs(2))).into_owned();
     timer.done(args, &stdout, &lines.lock().unwrap_or_else(|e| e.into_inner()).join("\n"), status.success());
     if status.success() {
         return Ok(stdout);
@@ -910,22 +922,6 @@ fn run_git_net(dir: &Path, args: &[&str], input: Option<&str>, envs: &[(&str, &s
         "stderr": stderr,
         "stdout": stdout,
     }))))
-}
-
-fn kill_tree(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        let _ = Command::new("pkill").args(["-TERM", "-P", &child.id().to_string()]).status();
-    }
-    #[cfg(windows)]
-    {
-        let mut c = Command::new("taskkill");
-        c.args(["/T", "/F", "/PID", &child.id().to_string()]);
-        git_cli::hide_console(&mut c);
-        let _ = c.status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 fn parse_progress(line: &str) -> Progress {
@@ -1015,7 +1011,7 @@ fn ahead_upstream(dir: &Path) -> u32 {
     count(dir, "@{upstream}..HEAD")
 }
 
-fn conflicted_files(dir: &Path) -> Vec<String> {
+pub(crate) fn conflicted_files(dir: &Path) -> Vec<String> {
     git_cli::run(dir, &["-c", "core.quotepath=false", "diff", "--name-only", "-z", "--diff-filter=U"], None)
         .map(|s| s.split('\0').filter(|l| !l.is_empty()).map(str::to_string).collect())
         .unwrap_or_default()
@@ -1057,7 +1053,10 @@ fn check_remote_name(dir: &Path, name: &str) -> Result<()> {
 }
 
 fn check_url(url: &str) -> Result<()> {
-    if url.trim().is_empty() || url.contains(char::is_whitespace) {
+    let url = url.trim();
+    // Folders may well have spaces in their names; web and ssh addresses can't
+    let local = Path::new(url).is_absolute() || url.starts_with("file://");
+    if url.is_empty() || url.contains(['\r', '\n', '\0']) || (!local && url.contains(char::is_whitespace)) {
         return Err(CoreError::new(ErrorCode::InvalidName, "地址不能为空，也不能有空格"));
     }
     Ok(())

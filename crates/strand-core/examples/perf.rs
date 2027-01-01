@@ -103,7 +103,7 @@ fn main() {
         row(name, "500 ms", ms(t), 500.0);
         println!("    （其中操作、快照和重新读取日志 {:.0} ms，读状态和第一页 {:.0} ms）", t_op, ms(t) - t_op);
     };
-    let sel = Selection { files: vec![SelectedFile { path: "src/d023/f045.txt".into(), old_path: None, whole: true, lines: Vec::new() }] };
+    let sel = Selection { files: vec![SelectedFile { path: "src/d023/f045.txt".into(), old_path: None, whole: true, lines: Vec::new(), stamp: None }] };
     write(&mut s, "提交 1 个文件", &mut |s| {
         s.commit_create("性能测试的提交", &sel, false, None).unwrap();
     });

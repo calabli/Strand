@@ -423,7 +423,7 @@ impl Session {
                     let _ = std::fs::remove_file(self.squash_file()?);
                 }
                 if self.state()?.state == RepoMode::Merging {
-                    let files = self.conflicted_files().unwrap_or_default();
+                    let files = crate::remote::conflicted_files(self.path());
                     Err(CoreError::new(ErrorCode::Conflicts, format!("合并 {source} 时有 {} 个文件冲突", files.len()))
                         .with_detail(serde_json::json!({ "files": files })))
                 } else {
@@ -549,7 +549,7 @@ impl Session {
             Ok(()) => Ok(RebaseOutcome::Rebased),
             Err(e) => {
                 if self.state()?.state == RepoMode::Rebasing {
-                    let files = self.conflicted_files().unwrap_or_default();
+                    let files = crate::remote::conflicted_files(self.path());
                     Err(CoreError::new(ErrorCode::Conflicts, format!("变基到 {onto} 时有 {} 个文件冲突", files.len()))
                         .with_detail(serde_json::json!({ "files": files })))
                 } else {
@@ -670,11 +670,6 @@ impl Session {
             }
         }
         Ok(())
-    }
-
-    fn conflicted_files(&self) -> Result<Vec<String>> {
-        let out = git_cli::run(self.path(), &["-c", "core.quotepath=false", "diff", "--name-only", "-z", "--diff-filter=U"], None)?;
-        Ok(out.split('\0').filter(|l| !l.is_empty()).map(str::to_string).collect())
     }
 }
 

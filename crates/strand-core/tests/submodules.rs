@@ -240,8 +240,8 @@ fn partial_commit_runs_clean_filters_for_whole_files() {
     }
     let sel = Selection {
         files: vec![
-            SelectedFile { path: "a.txt".into(), old_path: None, whole: false, lines },
-            SelectedFile { path: "a.up".into(), old_path: None, whole: true, lines: vec![] },
+            SelectedFile { path: "a.txt".into(), old_path: None, whole: false, lines, stamp: None },
+            SelectedFile { path: "a.up".into(), old_path: None, whole: true, lines: vec![], stamp: None },
         ],
     };
     s.commit_create("部分提交", &sel, false, None).unwrap();
@@ -265,7 +265,7 @@ fn lfs_files_commit_whole_only() {
     let s = Session::open(p).unwrap();
     let diff = s.diff_worktree("big.dat", false, 3).unwrap();
     assert!(diff.lfs);
-    let sel = Selection { files: vec![SelectedFile { path: "big.dat".into(), old_path: None, whole: false, lines: vec![LineRef { hunk: 0, line: 1 }] }] };
+    let sel = Selection { files: vec![SelectedFile { path: "big.dat".into(), old_path: None, whole: false, lines: vec![LineRef { hunk: 0, line: 1 }], stamp: None }] };
     let e = s.commit_create("只提交一行", &sel, false, None).unwrap_err();
     assert!(e.message.contains("LFS"), "{}", e.message);
     // A plain (non-LFS) diff isn't marked

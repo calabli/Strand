@@ -17,6 +17,8 @@ mod diff;
 pub mod error;
 pub mod file_history;
 pub mod file_lock;
+mod files;
+mod proc;
 pub mod git_cli;
 pub mod gitconfig;
 pub mod graph;

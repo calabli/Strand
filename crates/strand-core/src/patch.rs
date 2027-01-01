@@ -105,7 +105,10 @@ impl Session {
                 return match git_cli::run(self.path(), &["am", "--3way", "--keep-cr", &f], None) {
                     Ok(_) => Ok(n),
                     Err(e) => {
-                        let _ = git_cli::run(self.path(), &["am", "--abort"], None);
+                        if git_cli::run(self.path(), &["am", "--abort"], None).is_err() {
+                            return Err(CoreError::new(ErrorCode::GitFailed, "补丁没法生成提交，撤掉这次应用也失败了，请在终端里运行 git am --abort")
+                                .with_detail(e.detail.unwrap_or_default()));
+                        }
                         Err(CoreError::new(ErrorCode::GitFailed, "补丁没法直接生成提交（和现在的代码对不上），仓库没有改动。可以改成应用到工作区，解决冲突后再提交")
                             .with_detail(e.detail.unwrap_or_default()))
                     }

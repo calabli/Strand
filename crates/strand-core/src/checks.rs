@@ -17,7 +17,6 @@
 //! When a check fails, issues like "file:line:col: message" are recognized in the output; anything not recognized is shown as raw output.
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -226,27 +225,13 @@ pub fn run(dir: &Path, kind: CheckKind, command: &str, files: &[String], cancel:
         .env("NO_COLOR", "1")
         .env("GIT_TERMINAL_PROMPT", "0");
     git_cli::hide_console(&mut cmd);
+    crate::proc::own_group(&mut cmd);
 
     let start = Instant::now();
     let mut child = cmd.spawn().map_err(|e| CoreError::git("没能运行命令", e))?;
-    let mut out_pipe = child.stdout.take();
-    let mut err_pipe = child.stderr.take();
-    let read_out = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        if let Some(p) = out_pipe.as_mut() {
-            let _ = p.take((MAX_OUTPUT + 1) as u64).read_to_end(&mut b);
-            let _ = std::io::copy(p, &mut std::io::sink());
-        }
-        b
-    });
-    let read_err = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        if let Some(p) = err_pipe.as_mut() {
-            let _ = p.take((MAX_OUTPUT + 1) as u64).read_to_end(&mut b);
-            let _ = std::io::copy(p, &mut std::io::sink());
-        }
-        b
-    });
+    let cap = MAX_OUTPUT + 1;
+    let read_out = crate::proc::drain(child.stdout.take().expect("piped"), cap, || {});
+    let read_err = crate::proc::drain(child.stderr.take().expect("piped"), cap, || {});
 
     let mut timed_out = false;
     let status = loop {
@@ -255,15 +240,15 @@ pub fn run(dir: &Path, kind: CheckKind, command: &str, files: &[String], cancel:
         }
         if cancel.is_cancelled() || start.elapsed() > TIMEOUT {
             timed_out = !cancel.is_cancelled();
-            kill_tree(&mut child);
+            crate::proc::kill_tree(&mut child);
             break None;
         }
         std::thread::sleep(Duration::from_millis(30));
     };
     // After a cancel the child (a grandchild started by sh) may still hold the pipes, so the reader threads may not finish; don't wait for them
     let (mut raw, truncated) = if status.is_some() {
-        let mut raw = read_out.join().unwrap_or_default();
-        let err = read_err.join().unwrap_or_default();
+        let mut raw = read_out.finish(Duration::from_secs(2));
+        let err = read_err.finish(Duration::from_secs(2));
         if !raw.is_empty() && !err.is_empty() && !raw.ends_with(b"\n") {
             raw.push(b'\n');
         }
@@ -302,23 +287,6 @@ pub fn run(dir: &Path, kind: CheckKind, command: &str, files: &[String], cancel:
         ms: start.elapsed().as_millis() as u64,
         changed,
     })
-}
-
-fn kill_tree(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        // A command started by sh -c may start its own children; kill the direct child first, grandchildren usually exit once their pipes close
-        let _ = Command::new("pkill").args(["-TERM", "-P", &child.id().to_string()]).status();
-    }
-    #[cfg(windows)]
-    {
-        let mut c = Command::new("taskkill");
-        c.args(["/T", "/F", "/PID", &child.id().to_string()]);
-        git_cli::hide_console(&mut c);
-        let _ = c.status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 fn strip_ansi(s: &str) -> String {

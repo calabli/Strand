@@ -1,5 +1,6 @@
 // The diff tab: what is compared decides what can be done there (checking lines, editing, rolling back, blame).
 
+import { useEffect } from "react";
 import type { DiffTarget } from "../app/diffTarget";
 import type { DiffTabs } from "../app/diffTabs";
 import type { LineSelection } from "../app/lines";
@@ -54,6 +55,10 @@ interface Props {
 export function DiffPane({ r, diffs, target, lines, rollback, find, onLocate }: Props) {
   const { diff } = diffs;
   const change = r.status?.changes.find((c) => c.path === target.path)?.status;
+  const { syncStamp } = lines;
+  useEffect(() => {
+    if (target.kind === "worktree" && diff.pickStamp) syncStamp(target.path, diff.pickStamp);
+  }, [target.kind, target.path, diff.pickStamp, syncStamp]);
   return (
     <DiffView
       diff={diff.data}
@@ -67,7 +72,7 @@ export function DiffPane({ r, diffs, target, lines, rollback, find, onLocate }: 
         target.kind === "worktree" && !diff.data?.lfs && change === "M"
           ? {
               excluded: new Set(lines.lineSel[target.path]?.excluded ?? []),
-              onToggle: (keys, on, all) => lines.toggleLines(target.path, keys, on, all),
+              onToggle: (keys, on, all) => lines.toggleLines(target.path, keys, on, all, diff.pickStamp),
               keys: diff.pickKeys,
             }
           : undefined

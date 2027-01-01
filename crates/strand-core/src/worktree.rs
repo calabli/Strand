@@ -35,7 +35,18 @@ impl Session {
         let d = repo
             .diff_tree_to_workdir_with_index(head.as_ref(), Some(&mut opts))
             .map_err(|e| CoreError::git("读取差异失败", e))?;
-        diff::first_file_lfs(&repo, &d, path, context)
+        // Before diffing, so content changing meanwhile gives a stamp that no longer matches
+        let stamp = self.content_stamp(&repo, path);
+        let mut file = diff::first_file_lfs(&repo, &d, path, context)?;
+        file.stamp = Some(stamp);
+        Ok(file)
+    }
+
+    /// The committed and the worktree content of a file, as one id
+    fn content_stamp(&self, repo: &git2::Repository, path: &str) -> String {
+        let head = head_tree(repo).and_then(|t| t.get_path(std::path::Path::new(path)).ok()).map(|e| e.id().to_string()).unwrap_or_default();
+        let work = git2::Oid::hash_file(git2::ObjectType::Blob, self.path().join(path)).map(|o| o.to_string()).unwrap_or_default();
+        format!("{head}:{work}")
     }
 
     /// Create a commit from the checked files and return the new commit's id.
@@ -226,7 +237,10 @@ impl Session {
             git_cli::run_env(self.path(), &args, message, &[("GIT_INDEX_FILE", idx.as_str())]).map_err(|e| crate::hooks::explain_commit_error(self.path(), e))?;
             // In the real index, align committed paths with the new HEAD; remaining changes of partially committed files stay in the worktree
             let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
-            let _ = git_cli::run_paths(self.path(), &["reset", "--quiet"], &paths, &[]);
+            // The commit is made either way: a failure here only leaves the index showing the old content
+            if let Err(e) = git_cli::run_paths(self.path(), &["reset", "--quiet"], &paths, &[]) {
+                crate::console::note(&format!("提交成功了，但更新索引失败：{}", e.message));
+            }
             let id = git_cli::run(self.path(), &["rev-parse", "HEAD"], None)?;
             Ok(id.trim().to_string())
         });
@@ -263,6 +277,10 @@ impl Session {
         }
         for f in selection.files.iter().filter(|f| !f.whole) {
             let content = self.partial_content(repo, &f.path, &f.lines)?;
+            // Checked after reading: the lines were picked by position, so they only mean anything for the same content
+            if f.stamp.as_ref().is_some_and(|s| *s != self.content_stamp(repo, &f.path)) {
+                return Err(CoreError::new(ErrorCode::InvalidRange, format!("{} 已经变了，请重新勾选要提交的行", f.path)));
+            }
             // Pipe through `git hash-object -w --stdin --path` so core.autocrlf and .gitattributes clean filters run identically to `git add`
             let path_arg = format!("--path={}", f.path);
             let oid_str = git_cli::run_bytes(self.path(), &["hash-object", "-w", "--stdin", &path_arg], Some(&content), &[])?;

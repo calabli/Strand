@@ -274,7 +274,7 @@ impl WindowSession {
         if let Ok(exe) = std::env::current_exe() {
             for e in &left[1..] {
                 let target = std::fs::canonicalize(&e.path).unwrap_or_else(|_| PathBuf::from(&e.path));
-                let _ = std::process::Command::new(&exe).arg("--repo").arg(&target).spawn();
+                let _ = crate::spawn_reaped(std::process::Command::new(&exe).arg("--repo").arg(&target));
             }
         }
         Some(left[0].path.clone())

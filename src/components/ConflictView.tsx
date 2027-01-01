@@ -70,6 +70,7 @@ export function ConflictView({ session, repo, onDone, onChanged, onLater, onAbor
   const [open, setOpen] = useState<string | null>(null);
   const [checked, setChecked] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [replace, setReplace] = useState<{ message: string; go: () => Promise<boolean> } | null>(null);
   /** Binary files with the image preview expanded */
   const [preview, setPreview] = useState<Set<string>>(new Set());
 
@@ -154,16 +155,20 @@ export function ConflictView({ session, repo, onDone, onChanged, onLater, onAbor
   };
 
   /** After a write: finish if the session ended, otherwise let the outside re-read */
-  const after = async (p: Promise<{ state: RepoState }>, path?: string) => {
+  const after = async (run: (overwrite: boolean) => Promise<{ state: RepoState }>, path?: string, overwrite = false): Promise<boolean> => {
     setBusy(true);
     try {
-      const w = await p;
+      const w = await run(overwrite);
       if (path) setResolved((r) => [...new Set([...r, path])]);
       onChanged(w.state);
       if (path) focusNext();
       return true;
     } catch (e) {
       const err = errOf(e);
+      if (err.code === "EDITED_OUTSIDE") {
+        setReplace({ message: tr(err.message), go: () => after(run, path, true) });
+        return false;
+      }
       if (err.code === "UNMARKED_BLOCKS") setChecked(true);
       onError(err.message);
       return false;
@@ -221,16 +226,23 @@ export function ConflictView({ session, repo, onDone, onChanged, onLater, onAbor
     }
   };
 
-  const take = (f: ConflictFile, side: Side) => after(api.mergeTakeFile(f.path, side), f.path);
+  const take = (f: ConflictFile, side: Side) => after((o) => api.mergeTakeFile(f.path, side, o), f.path);
   const apply = async (f: ConflictFile) => {
     if (unmarkedIn(f) > 0) {
       setChecked(true);
       return;
     }
-    if (await after(api.mergeApplyFile(f.path, marks[f.path] ?? {}), f.path)) {
+    const done = () => {
       setOpen(null);
       setChecked(false);
-    }
+    };
+    const m = marks[f.path] ?? {};
+    const run = async (o: boolean) => {
+      const w = await api.mergeApplyFile(f.path, m, o);
+      done();
+      return w;
+    };
+    await after(run, f.path);
   };
   /** Accept all non-conflicting blocks (spec §8.7), across all files */
   const acceptNonConflicting = () => {
@@ -291,8 +303,35 @@ export function ConflictView({ session, repo, onDone, onChanged, onLater, onAbor
     </div>
   );
 
+  /** Shown when the file to be replaced was edited elsewhere */
+  const replaceDialog = replace && (
+    <div className="modal-back">
+      <div className="modal" role="alertdialog" aria-label={t("覆盖别处的修改？")} onKeyDown={(e) => e.key === "Escape" && setReplace(null)}>
+        <h2>{t("覆盖别处的修改？")}</h2>
+        <p className="modal-msg">{replace.message}</p>
+        <div className="modal-btns">
+          <button type="button" className="btn" autoFocus onClick={() => setReplace(null)}>
+            {t("取消")}
+          </button>
+          <button
+            type="button"
+            className="btn primary"
+            onClick={() => {
+              setReplace(null);
+              void replace.go();
+            }}
+          >
+            {t("覆盖")}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
   if (file) {
     return (
+      <>
+      {replaceDialog}
       <MergeWindow
         file={file}
         session={session}
@@ -313,11 +352,13 @@ export function ConflictView({ session, repo, onDone, onChanged, onLater, onAbor
         onApply={() => apply(file)}
         sideLabel={sideLabel}
       />
+      </>
     );
   }
 
   return (
     <div className="cf-list-wrap">
+      {replaceDialog}
       <div className="cf-box">
         {header}
         <div className="cf-row cf-th">
@@ -333,13 +374,13 @@ export function ConflictView({ session, repo, onDone, onChanged, onLater, onAbor
           const tipMine =
             f.kind === "rename"
               ? t("接受你的：用你的文件名 {0}", f.mine_path ?? "")
-              : f.kind === "modify_delete"
+              : f.kind === "modify_delete" || (f.kind === "submodule" && f.mine_change === "deleted")
                 ? f.mine_change === "deleted" ? t("接受你的：删除这个文件") : t("接受你的：保留你改过的文件")
                 : t("整个文件接受你的");
           const tipTheirs =
             f.kind === "rename"
               ? t("接受对方的：用对方的文件名 {0}", f.theirs_path ?? "")
-              : f.kind === "modify_delete"
+              : f.kind === "modify_delete" || (f.kind === "submodule" && f.theirs_change === "deleted")
                 ? f.theirs_change === "deleted" ? t("接受对方的：删除这个文件") : t("接受对方的：保留对方改过的文件")
                 : t("整个文件接受对方的");
           return (
@@ -384,6 +425,7 @@ export function ConflictView({ session, repo, onDone, onChanged, onLater, onAbor
                 )}
               </span>
               {f.kind === "lock" && <span className="cf-note dim">{t("锁文件：建议用对方的，完成合并后重新生成")}</span>}
+              {f.kind === "submodule" && <span className="cf-note dim">{t("子模块，只能整个选一边")}</span>}
               {f.kind === "link" && <span className="cf-note dim">{t("符号链接，只能整个选一边")}</span>}
               {f.kind === "binary" && !isImage(f.path) && <span className="cf-note dim">{t("二进制文件，只能整个选一边")}</span>}
               {f.kind === "binary" && isImage(f.path) && !preview.has(f.path) && <span className="cf-note dim">{t("图片只能整个选一边，点 ◧ 先看看两边")}</span>}

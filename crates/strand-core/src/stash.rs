@@ -53,6 +53,7 @@ pub struct ShelfEntry {
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct ShelfIndex {
     next_id: u64,
     entries: Vec<ShelfEntry>,
@@ -178,6 +179,15 @@ impl Session {
             .ok_or_else(|| CoreError::new(ErrorCode::NotFound, "这条贮藏已经不在了，列表可能已经变化"))
     }
 
+    /// Where a stash is now: indexes shift when stashes are added or dropped, ids don't
+    pub fn stash_index(&self, id: &str) -> Result<usize> {
+        self.stash_list()?
+            .into_iter()
+            .find(|e| e.id == id)
+            .map(|e| e.index)
+            .ok_or_else(|| CoreError::new(ErrorCode::NotFound, "这条贮藏已经不在了，列表可能已经变化"))
+    }
+
     /// Stash all tracked changes; with `include_untracked`, untracked files too (git stash -u; ignored files stay)
     pub fn stash_push(&self, message: Option<&str>, include_untracked: bool) -> Result<()> {
         let before = self.stash_list()?.first().map(|e| e.id.clone());
@@ -255,20 +265,29 @@ impl Session {
 
     fn shelf_read(&self) -> Result<ShelfIndex> {
         let p = self.shelf_dir()?.join("index.json");
-        Ok(std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default())
+        crate::files::read_json(&p, "暂存架索引")
+    }
+
+    /// Held around reading, changing and writing the index: every window is its own process. Not reentrant.
+    fn shelf_lock(&self) -> Result<Option<crate::file_lock::FileLock>> {
+        match crate::file_lock::lock_within(&self.shelf_dir()?.join("index.lock"), std::time::Duration::from_secs(10)) {
+            Ok(Some(l)) => Ok(Some(l)),
+            Ok(None) => Err(CoreError::new(ErrorCode::RepoBusy, "另一个窗口正在写暂存架")),
+            // The file system has no locks: carry on without
+            Err(_) => Ok(None),
+        }
     }
 
     fn shelf_write(&self, idx: &ShelfIndex) -> Result<()> {
         let dir = self.shelf_dir()?;
         std::fs::create_dir_all(&dir).map_err(io("保存暂存架失败"))?;
         let data = serde_json::to_vec_pretty(idx).map_err(|e| CoreError::git("保存暂存架失败", e))?;
-        let tmp = dir.join("index.json.tmp");
-        std::fs::write(&tmp, data).map_err(io("保存暂存架失败"))?;
-        std::fs::rename(&tmp, dir.join("index.json")).map_err(io("保存暂存架失败"))
+        crate::files::write_atomic(&dir.join("index.json"), &data).map_err(io("保存暂存架失败"))
     }
 
     /// Shelf entries, newest first (deleted ones hidden; expired ones cleaned up along the way)
     pub fn shelf_list(&self) -> Result<Vec<ShelfEntry>> {
+        let _lock = self.shelf_lock()?;
         let mut idx = self.shelf_read()?;
         let cutoff = now() - SHELF_KEEP_SECS;
         let dir = self.shelf_dir()?;
@@ -287,12 +306,13 @@ impl Session {
     }
 
     /// Ids of shelf entries not deleted (for op log snapshots)
-    pub(crate) fn shelf_visible(&self) -> Vec<u64> {
-        self.shelf_read().map(|i| i.entries.iter().filter(|e| e.deleted.is_none()).map(|e| e.id).collect()).unwrap_or_default()
+    pub(crate) fn shelf_visible(&self) -> Result<Vec<u64>> {
+        Ok(self.shelf_read()?.entries.iter().filter(|e| e.deleted.is_none()).map(|e| e.id).collect())
     }
 
     /// Restore the shelf's visible entries on undo or redo
     pub(crate) fn shelf_set_visible(&self, ids: &[u64]) -> Result<()> {
+        let _lock = self.shelf_lock()?;
         let mut idx = self.shelf_read()?;
         for e in &mut idx.entries {
             let show = ids.contains(&e.id);
@@ -329,18 +349,20 @@ impl Session {
         if patch.is_empty() {
             return Err(CoreError::new(ErrorCode::NothingSelected, "选中的文件没有改动"));
         }
+        let lock = self.shelf_lock()?;
         let mut idx = self.shelf_read()?;
         idx.next_id += 1;
         let id = idx.next_id;
         let dir = self.shelf_dir()?;
         std::fs::create_dir_all(&dir).map_err(io("保存暂存架失败"))?;
         // Write the patch before changing the worktree: if it can't be written, change nothing (spec §15: data safety)
-        std::fs::write(dir.join(format!("{id}.patch")), &patch).map_err(io("保存暂存架失败"))?;
+        crate::files::write_atomic(&dir.join(format!("{id}.patch")), &patch).map_err(io("保存暂存架失败"))?;
         let name = if name.trim().is_empty() { format!("改动 · {id}") } else { name.trim().to_string() };
         let base = self.git2()?.head().ok().and_then(|h| h.target()).map(|o| o.to_string()).unwrap_or_default();
         let entry = ShelfEntry { id, name, time: now(), files, base, deleted: None };
         idx.entries.push(entry.clone());
         self.shelf_write(&idx)?;
+        drop(lock);
         let tracked: Vec<&str> = paths.iter().filter(|p| !untracked.contains(p)).map(String::as_str).collect();
         if !tracked.is_empty() {
             git_cli::run_paths(self.path(), &["restore", "--source=HEAD", "--staged", "--worktree"], &tracked, &[])?;
@@ -426,11 +448,12 @@ impl Session {
 
     /// Save the patches of the `keep` files as a new same-named entry after the original and return its id
     fn shelf_add_rest(&self, entry: &ShelfEntry, keep: &[(Vec<String>, Vec<u8>)]) -> Result<u64> {
+        let _lock = self.shelf_lock()?;
         let mut idx = self.shelf_read()?;
         idx.next_id += 1;
         let rest_id = idx.next_id;
         let rest: Vec<u8> = keep.iter().flat_map(|(_, b)| b.iter().copied()).collect();
-        std::fs::write(self.shelf_dir()?.join(format!("{rest_id}.patch")), &rest).map_err(io("保存暂存架失败"))?;
+        crate::files::write_atomic(&self.shelf_dir()?.join(format!("{rest_id}.patch")), &rest).map_err(io("保存暂存架失败"))?;
         let kept: Vec<&String> = keep.iter().flat_map(|(n, _)| n.iter()).collect();
         let files = entry.files.iter().filter(|f| kept.contains(&&f.path)).cloned().collect();
         let rest_entry = ShelfEntry { id: rest_id, name: entry.name.clone(), time: entry.time, files, base: entry.base.clone(), deleted: None };
@@ -475,8 +498,13 @@ impl Session {
         if self.state()?.state != crate::model::RepoMode::Normal {
             return Ok(None);
         }
+        let Ok(id) = text.trim().parse::<u64>() else {
+            let _ = std::fs::remove_file(&marker);
+            return Ok(None);
+        };
+        // Keep the marker while the index can't be read, so the changes are still restored later
+        self.shelf_read()?;
         let _ = std::fs::remove_file(&marker);
-        let Ok(id) = text.trim().parse::<u64>() else { return Ok(None) };
         let Ok(entry) = self.shelf_entry(id) else { return Ok(None) };
         crate::console::note("放回拉取前搁置的改动");
         let e = match self.shelf_restore(id) {
@@ -591,6 +619,7 @@ impl Session {
         if name.trim().is_empty() {
             return Err(CoreError::new(ErrorCode::InvalidName, "名字不能为空"));
         }
+        let _lock = self.shelf_lock()?;
         let mut idx = self.shelf_read()?;
         let e = idx.entries.iter_mut().find(|e| e.id == id && e.deleted.is_none()).ok_or_else(shelf_gone)?;
         e.name = name.trim().to_string();
@@ -602,6 +631,7 @@ impl Session {
     }
 
     fn shelf_mark_deleted(&self, id: u64) -> Result<()> {
+        let _lock = self.shelf_lock()?;
         let mut idx = self.shelf_read()?;
         if let Some(e) = idx.entries.iter_mut().find(|e| e.id == id) {
             e.deleted = Some(now());
